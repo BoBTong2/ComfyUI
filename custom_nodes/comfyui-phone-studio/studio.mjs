@@ -379,6 +379,14 @@ const newSheet='영상에서 시트 전체 새로 생성';
 const subjects=[[0,'자동'],[-1,'자동 · 여성'],[-2,'자동 · 남성'],[-3,'두 명 모두'],
   ...Array.from({length:8},(_,i)=>[i+1,'왼쪽부터 '+(i+1)+'번'])];
 const subjectCode=value=>subjects.find(([id,title])=>String(id)===String(value)||title===value)?.[0]??0;
+function isSheetGenerateChoice(val){return val===redrawPortrait||val===newSheet}
+function isAttachedSheet(val){return !!(val&&!isSheetGenerateChoice(val))}
+function extendSheetSlots(d){return Number(d.person)===-3?['sheet','sheetB']:['sheet']}
+function extendNeedsSheetGenerate(d){
+  if(d.withoutSheet)return false;
+  // Attached file → reuse; empty AUTO / redraw / new → may generate.
+  return extendSheetSlots(d).some(key=>!isAttachedSheet(d[key]));
+}
 let imageRatios, editRatios;
 const editRatioAliases={
   '9:16 (Portrait)':'9:16 (Portrait Widescreen)','16:9 (Landscape)':'16:9 (Widescreen)',
@@ -505,11 +513,13 @@ function selectMedia(owner,name,value,label){
   if(owner==='extend'&&name==='video'&&drafts[owner].video!==value){
     drafts.extend.sheet='';delete drafts.extend.sheetSelectedFile;
     drafts.extend.sheetB='';delete drafts.extend.sheetBSelectedFile;
-    queueMicrotask(()=>refreshMedia('extend','sheetB'));
-    queueMicrotask(()=>refreshMedia('extend','sheet'));
   }
   drafts[owner][name]=value;drafts[owner][name+'SelectedFile']={value,label};save();
-  if(owner==='extend'&&['sheet','sheetB','video'].includes(name))queueMicrotask(refreshSheetLibrary);
+  // Sheet attach/clear toggles generation controls — full redraw, not just the media tile.
+  if(owner==='extend'&&['sheet','sheetB','video'].includes(name))
+    queueMicrotask(()=>{if(mode===owner)draw()});
+  else if(owner==='video'&&name==='sheet'&&drafts.video.useSheet)
+    queueMicrotask(()=>{if(mode===owner)draw()});
 }
 function refreshMedia(owner,name){
   if(mode!==owner)return;
@@ -1650,7 +1660,8 @@ function continuationReferences(p,d){
     const person=select(p,'person','영상 인물 선택',subjects);
     p.append(el('p','자동은 두 명이면 왼쪽·오른쪽 두 사람 모두, 한 명이면 중앙 인물의 시트를 사용합니다. 시트가 없는 인물은 새로 만듭니다.','hint'));
     person.addEventListener('change',()=>{for(const key of ['sheet','sheetB']){d[key]='';delete d[key+'SelectedFile']}save();draw()});
-    if(configs.extend.graph[74]){
+    const needsGenerate=extendNeedsSheetGenerate(d);
+    if(needsGenerate&&configs.extend.graph[74]){
       if(configs.extend.graph[101]){
         const method=select(p,'sheetMethod','시트 생성 방식',['한 장으로 생성','세 시점 따로 생성']);
         const hint=el('p',sheetFramingHint(method.value),'hint');p.append(hint);
@@ -1658,6 +1669,8 @@ function continuationReferences(p,d){
       }
       const quality=select(p,'sheetQuality','캐릭터 시트 생성 품질',['20스텝','20+12스텝']);
       quality.addEventListener('change',refreshSheetLibrary);
+    }else if(!needsGenerate){
+      p.append(el('p','첨부 시트 사용 · 새 시트를 만들지 않습니다.','hint'));
     }
     const picker=el('div');picker.id='continuation-sheets';p.append(picker);refreshSheetLibrary();
   }
@@ -1771,16 +1784,20 @@ function draw(){
     sheetOn.onchange=()=>{setDraft('useSheet',sheetOn.checked,k);draw();p.querySelector('[name=useSheet]')?.focus({preventScroll:true})};
     if(d.useSheet){
       media(p,'sheet','캐릭터 시트','image');
-      select(p,'sheetMethod','시트 생성 방식',['한 장으로 생성','세 시점 따로 생성'],true);
-      select(p,'sheetQuality','캐릭터 시트 생성 품질',['20스텝','20+12스텝'],true);
-      p.append(el('p',sheetFramingHint(d.sheetMethod||'한 장으로 생성'),'hint'));
-      p.append(el('p','캐릭터시트 탭(Qwen)과 같은 방식입니다. 시트가 없으면 그 탭에서 만든 뒤 여기서 고르세요.','hint'));
-      p.append(button('캐릭터시트 탭에서 만들기',async()=>{
-        await openMode('sheet');
-        Object.assign(drafts.sheet,{imageSheetMethod:d.sheetMethod||'한 장으로 생성',imageSheetQuality:d.sheetQuality||'20스텝',imageSheetEngine:'qwen'});
-        if(d.image)selectMedia('sheet','image',d.image,d.imageSelectedFile?.label||d.image.split('/').pop());
-        save();draw();message('캐릭터시트 탭을 열었습니다. 생성 후 결과에서 「영상 생성에 사용」또는 이 탭의 시트 칸에 넣으세요.');
-      }));
+      if(isAttachedSheet(d.sheet)){
+        p.append(el('p','첨부 시트 사용 · 새 시트를 만들지 않고 인물 고정에만 씁니다.','hint'));
+      }else{
+        p.append(el('p','시트를 첨부하면 그대로 인물 고정에 씁니다. 없으면 캐릭터시트 탭에서 만든 뒤 여기로 가져오세요.','hint'));
+        select(p,'sheetMethod','시트 생성 방식',['한 장으로 생성','세 시점 따로 생성'],true);
+        select(p,'sheetQuality','캐릭터 시트 생성 품질',['20스텝','20+12스텝'],true);
+        p.append(el('p',sheetFramingHint(d.sheetMethod||'한 장으로 생성'),'hint'));
+        p.append(button('캐릭터시트 탭에서 만들기',async()=>{
+          await openMode('sheet');
+          Object.assign(drafts.sheet,{imageSheetMethod:d.sheetMethod||'한 장으로 생성',imageSheetQuality:d.sheetQuality||'20스텝',imageSheetEngine:'qwen'});
+          if(d.image)selectMedia('sheet','image',d.image,d.imageSelectedFile?.label||d.image.split('/').pop());
+          save();draw();message('캐릭터시트 탭을 열었습니다. 생성 후 결과에서 「영상 시트로 사용」또는 이 탭의 시트 칸에 넣으세요.');
+        }));
+      }
     }
   }
   if(k==='extend'){media(p,'video','이어갈 원본 영상','video');continuationReferences(p,d);if(d.restore==='2')media(p,'manual','첫 프레임 PNG','image')}
@@ -2116,15 +2133,18 @@ function graphFor(k,d){
     const stamp=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Seoul',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
     n(29).filename_prefix=n(29).filename_prefix.replace(/\/\d{4}-\d{2}-\d{2}\//,'/'+stamp+'/');
     n(4).last_frame_image=(useLast&&!pov)?lastFile:emptyImage;
+    // Identity lock uses the attached sheet as person_image only — never enqueue a sheet job here.
     const sheetOn=ref&&!pov&&!!d.useSheet;
-    const personFile=sheetOn?need(d.sheet,'캐릭터 시트'):(d.person||'');
+    const personFile=sheetOn?need(isAttachedSheet(d.sheet)?d.sheet:'','캐릭터 시트'):(d.person||'');
     const personOn=ref&&!pov&&!!personFile;
     n(4).person=personOn;n(4).person_image=personOn?personFile:emptyImage;
     const bgOn=ref&&!pov&&!!d.background;
     n(4).background=bgOn;n(4).background_image=bgOn?d.background:emptyImage;
   }else{
     n(1).file=need(d.video,'원본 영상');n(2).value=d.prompt;n(22).value=+d.speed;n(32).noise_seed=+d.seed;n(20).length=+d.length;n(48).value=+d.restore;
-    Object.assign(n(41),{without_sheet:!!d.withoutSheet,sheet:d.withoutSheet?autoSheet:(d.sheet||autoSheet)});
+    // Prefer an attached sheet file; AUTO/redraw/new only when no attach (may generate).
+    const sheetChoice=d.withoutSheet?autoSheet:(d.sheet||autoSheet);
+    Object.assign(n(41),{without_sheet:!!d.withoutSheet,sheet:sheetChoice});
     if(g[74])n(41).quality=d.sheetQuality||'20스텝';
     if(g[101])n(101).method=d.sheetMethod||'한 장으로 생성';
     if(g[141]){
@@ -2555,6 +2575,10 @@ async function submitStudio(preview=false){
   if(k==='image'&&d.preset===presets[0]){d.preset=presets[1];setDraft('preset',d.preset,'image')}
   if(k==='image_h3'&&d.branch!=='text'&&!d.sheet){message('캐릭터 시트를 선택하세요.');return}
   if(k==='image_h3'&&d.branch==='text'&&!d.prompt.trim()){message('장면 설명을 입력하세요.');return}
+  if(k==='video'&&d.branch==='ref'&&d.pov!=='on'&&d.useSheet&&!isAttachedSheet(d.sheet)){
+    message('캐릭터 시트를 첨부하거나 「캐릭터시트 탭에서 만들기」로 만든 뒤 넣으세요. 첨부가 있으면 새 시트를 만들지 않습니다.');
+    return;
+  }
   if(k==='tools'){
     if(!d.video){message('고칠 영상을 선택하세요.');return}
     if(!d.sheet){message('얼굴 사진 또는 캐릭터 시트를 선택하세요.');return}
