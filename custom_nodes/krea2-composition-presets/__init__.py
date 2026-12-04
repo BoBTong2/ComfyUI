@@ -318,7 +318,7 @@ class KreaSheetKSampler:
 
     @staticmethod
     def refine_body_face(sheet, open_portrait, x0, x1, seed):
-        """Qwen-edit the body head+neck crop so eyes open while lighting stays continuous with the body."""
+        """Qwen-edit only the body head+neck crop (single image) so eyes open without a pasted-mask look."""
         import cv2
         import numpy as np
         import torch
@@ -329,59 +329,66 @@ class KreaSheetKSampler:
         from PIL import Image, ImageOps
 
         panel = sheet[0, :, x0:x1, :3].detach().cpu().clamp(0, 1).mul(255).round().byte().numpy()
-        portrait = open_portrait[0].detach().cpu().clamp(0, 1).mul(255).round().byte().numpy()
         h, w = panel.shape[:2]
         dest = KreaSheetKSampler._yunet_face(panel, score=0.45)
         if dest is None:
             return sheet
         dx, dy, dw, dh, _dlm = dest
-        # Include hair + neck/upper chest so Qwen must keep face continuous with the body.
+        # Hair + neck/upper chest stay in-frame so the edit cannot invent a floating head.
         y0 = max(0, dy - int(dh * 0.45))
         y1 = min(h, dy + dh + int(dh * 1.05))
         x0c = max(0, dx - int(dw * 0.55))
         x1c = min(w, dx + dw + int(dw * 0.55))
         crop = panel[y0:y1, x0c:x1c]
-        if crop.size == 0 or min(crop.shape[:2]) < 24:
+        ch, cw = crop.shape[:2]
+        if crop.size == 0 or min(ch, cw) < 24:
             return sheet
-        side = max(512, min(768, int(max(crop.shape[0], crop.shape[1]) / 16) * 16 or 512))
-        crop_img = ImageOps.fit(Image.fromarray(crop), (side, side), method=Image.Resampling.LANCZOS)
-        port_img = ImageOps.fit(Image.fromarray(portrait), (side, side), method=Image.Resampling.LANCZOS)
-        crop_t = torch.from_numpy(np.array(crop_img, dtype=np.float32) / 255.0).unsqueeze(0)
-        port_t = torch.from_numpy(np.array(port_img, dtype=np.float32) / 255.0).unsqueeze(0)
+        side = max(512, min(768, ((max(ch, cw) + 15) // 16) * 16))
+        # Pad (do not fit/crop) so we can unpad back to the exact body rectangle.
+        padded = ImageOps.pad(Image.fromarray(crop), (side, side), method=Image.Resampling.LANCZOS, color=(255, 255, 255))
+        crop_t = torch.from_numpy(np.array(padded, dtype=np.float32) / 255.0).unsqueeze(0)
         prompt = (
-            "Edit photograph 1 in place. Keep this exact crop's framing, shoulders, neck, collar, hair silhouette, "
-            "soft white-studio lighting and skin tone continuous from forehead through the jaw into the neck — "
-            "one living photograph, not a pasted headshot or mask. Open BOTH eyes naturally with visible irises "
-            "and pupils looking straight at the camera. Match facial identity to photograph 2. "
-            "Do not change the outfit, background or head pose. No text."
+            "Edit this one studio photograph in place. Keep the exact framing, shoulders, neck, collar, hair "
+            "silhouette, soft white-studio lighting and skin tone continuous from forehead through the jaw into "
+            "the neck — one living photograph, never a pasted headshot, mask, collage or second face. "
+            "Open BOTH eyes naturally with visible irises and pupils looking straight at the camera. "
+            "Do not change the outfit, background, head scale or pose. No text."
         )
         model = nodes.NODE_CLASS_MAPPINGS["DirectImageDiffusionLoader"]().load_model(
             "qwen-image-2.1-UC-BF16.gguf", "default")[0]
         clip = nodes.CLIPLoader().load_clip("qwen3vl_8b_int8_convrot.safetensors", "qwen_image")[0]
         vae = nodes.VAELoader().load_vae("qwen_image_2.1_vae_bf16.safetensors")[0]
+        # Single image only — a second identity photo was collaging extra faces onto the neck.
         pos, neg, latent = TextEncodeQwenImage21.execute(
-            clip, prompt, "", vae, resolution=0,
-            images={"image_1": crop_t, "image_2": port_t}).args
-        # Partial schedule (~half rewrite): keep body lighting/neck from the crop latent.
-        sigmas = torch.tensor([.926626, .89508, .845148, .704534, .414568, 0.])
+            clip, prompt, "", vae, resolution=0, images={"image_1": crop_t}).args
+        sigmas = torch.tensor([.89508, .845148, .704534, .414568, 0.])
         samples = SamplerCustom.execute(
             model, True, seed, 1.0, pos, neg, comfy.samplers.sampler_object("euler"), sigmas, latent).args[0]
         refined = nodes.VAEDecode().decode(vae, samples)[0][..., :3]
         refined_rgb = refined[0].detach().cpu().clamp(0, 1).mul(255).round().byte().numpy()
-        fitted = cv2.resize(refined_rgb, (x1c - x0c, y1 - y0), interpolation=cv2.INTER_LANCZOS4)
-        # Soft edge so the refined head+neck joins the body without a cut line.
-        mask = np.zeros((y1 - y0, x1c - x0c), np.float32)
-        cv2.ellipse(
-            mask, ((x1c - x0c) // 2, int((y1 - y0) * 0.42)),
-            (max(2, int((x1c - x0c) * 0.42)), max(2, int((y1 - y0) * 0.48))),
-            0, 0, 360, 1.0, -1)
-        mask = cv2.GaussianBlur(mask, (0, 0), sigmaX=max(2.0, (x1c - x0c) * 0.04))
-        mask = np.clip(mask, 0, 0.92)[..., None]
+        # Unpad: ImageOps.pad centers the original aspect inside the square.
+        scale = min(side / cw, side / ch)
+        rw, rh = int(round(cw * scale)), int(round(ch * scale))
+        left = (side - rw) // 2
+        top = (side - rh) // 2
+        unpadded = refined_rgb[top:top + rh, left:left + rw]
+        if unpadded.size == 0:
+            return sheet
+        fitted = cv2.resize(unpadded, (cw, ch), interpolation=cv2.INTER_LANCZOS4)
+        # Full-rectangle soft feather — not an oval face stamp.
+        mask = np.ones((ch, cw), np.float32)
+        feather = max(4, min(ch, cw) // 12)
+        for i in range(feather):
+            a = (i + 1) / (feather + 1)
+            mask[i, :] *= a
+            mask[-i - 1, :] *= a
+            mask[:, i] *= a
+            mask[:, -i - 1] *= a
+        mask = cv2.GaussianBlur(mask, (0, 0), sigmaX=max(1.0, feather * 0.35))[..., None]
         canvas = panel.copy()
         canvas[y0:y1, x0c:x1c] = np.clip(
             fitted.astype(np.float32) * mask + canvas[y0:y1, x0c:x1c].astype(np.float32) * (1.0 - mask),
             0, 255).astype(np.uint8)
-        # Final light face→neck Lab pull inside the same panel.
         again = KreaSheetKSampler._yunet_face(canvas, score=0.45)
         if again is not None:
             canvas = KreaSheetKSampler.harmonize_face_to_neck(canvas, again)
