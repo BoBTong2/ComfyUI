@@ -14,6 +14,8 @@ mjs = (ROOT / "custom_nodes/comfyui-phone-studio/studio.mjs").read_text(encoding
 direct = (ROOT / "custom_nodes/comfyui-h3-direct-video/__init__.py").read_text(encoding="utf-8")
 
 checks = {
+    "writer_continuity_note": "[시작 프레임 고정]" in mjs,
+    "opening_hold": "OPENING_HOLD_FRAMES" in direct,
     "writer_prefers_job_start": "Prefer the job's attached start/end frame" in mjs,
     "writer_video_start_branch": "k==='video'&&d.branch==='ref'" in mjs
     and "if(image&&mode==='T2VA')mode='I2VA'" in mjs,
@@ -75,3 +77,4 @@ report = {
 print(json.dumps(report, ensure_ascii=False, indent=2))
 if not report["ok"]:
     raise SystemExit(1)
+

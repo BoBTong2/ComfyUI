@@ -1,0 +1,30 @@
+{
+  "prompt_id": "fea23a49-588c-4db6-b483-cd81383b11fc",
+  "status": "success",
+  "completed": true,
+  "elapsed_s": 92.3,
+  "mses": {
+    "0": 9.0,
+    "12": 28.5,
+    "24": 30.4,
+    "48": 267.9,
+    "72": 824.4,
+    "100": 3064.2
+  },
+  "early_hold_ok": true,
+  "before_drift_mse_f24": 8734.5,
+  "conflict_prompt": true,
+  "video": {
+    "filename": "clip_00001_.mp4",
+    "subfolder": "FrameStudio\\Projects\\scene-drift-fix",
+    "type": "output",
+    "metadata": {
+      "kind": "video",
+      "width": 384,
+      "height": 672,
+      "duration": 5.165,
+      "fps": 24.007744433688288,
+      "frame_count": 124
+    }
+  }
+}

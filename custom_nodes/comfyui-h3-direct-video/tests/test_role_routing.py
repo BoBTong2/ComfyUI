@@ -114,6 +114,7 @@ class RoleRoutingTests(unittest.TestCase):
         self.assertEqual(result.args[2], 1)
         prompt = result.args[3]
         self.assertIn("OPENING LOCK", prompt)
+        self.assertIn("same location, lighting, wardrobe", prompt)
         self.assertIn("<Picture 1> only as the person", prompt)
         self.assertIn("<Picture 2> only as the background", prompt)
         self.assertTrue(prompt.endswith("The subject walks."))

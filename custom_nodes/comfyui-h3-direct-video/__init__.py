@@ -110,6 +110,8 @@ def role_prompt(prompt, soft_roles, continuous=True, first_locked=False, last_lo
         roles.append(
             "OPENING LOCK: The video's first frame is fixed to the supplied start image. "
             "Begin from that exact composition, pose, wardrobe placement and layout. "
+            "Keep that same location, lighting, wardrobe and camera setup for the whole clip while the requested action plays. "
+            "If the user prompt names a different room or background, ignore that conflict and stay in the opening place. "
             "Soft reference pictures are for identity or environment only — do not replace the opening with a sheet pose or a new scene."
         )
     if last_locked:
@@ -159,6 +161,17 @@ def stretch_to_canvas(image, width, height):
     samples = image[..., :3].movedim(-1, 1)
     samples = comfy.utils.common_upscale(samples, width, height, "lanczos", "disabled")
     return samples.movedim(1, -1)
+
+
+# MiniMax guide clips snap to 17k+5 lengths (5, 22, 39…). A short hold keeps early frames on the start image.
+OPENING_HOLD_FRAMES = 22
+
+
+def opening_guide_image(image, width, height, hold_frames=OPENING_HOLD_FRAMES):
+    frame = stretch_to_canvas(image[:1], width, height)
+    if hold_frames <= 1:
+        return frame
+    return frame.repeat(hold_frames, 1, 1, 1)
 
 
 class _DirectConditioning:
@@ -284,7 +297,7 @@ class _DirectConditioning:
                 if first_frame:
                     first = references["first_frame"]
                     if isinstance(first, torch.Tensor):
-                        first = stretch_to_canvas(first, width, height)
+                        first = opening_guide_image(first, width, height)
                     positive = MiniMaxH3AddGuide.execute(
                         positive=positive, latent=latent, frame_idx=0, vae=vae, image=first,
                     ).args[0]

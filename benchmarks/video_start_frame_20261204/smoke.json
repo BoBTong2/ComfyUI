@@ -1,5 +1,7 @@
 {
   "checks": {
+    "writer_continuity_note": true,
+    "opening_hold": true,
     "writer_prefers_job_start": true,
     "writer_video_start_branch": true,
     "writer_hint_video_start": true,

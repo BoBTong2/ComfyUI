@@ -2203,10 +2203,13 @@ async function attachQueuedWriter(graph,k,d){
   const id=String(Math.max(...Object.keys(graph).map(Number))+1);
   const format=await writerFormat(k,d),promptNode=k==='video'?'1':'2';
   // Prefer the job's attached start/end frame over a stale Writer-tab image.
+  // Match H3Direct's `image` when present so Writer vision cannot invent another place.
   let mode=w.wmode,image='';
   if(k==='video'&&d.branch==='ref'){
     const frameUse=d.frameUse||'first';
     image=(frameUse==='last'?(d.last||d.image):d.image)||'';
+    const locked=graph[4]?.inputs?.image;
+    if(typeof locked==='string'&&locked&&locked!==emptyImage)image=locked;
     if(image&&mode==='T2VA')mode='I2VA';
   }else if(k==='extend'){
     image=(d.restore==='2'&&d.manual)?d.manual:'';
@@ -2216,6 +2219,12 @@ async function attachQueuedWriter(graph,k,d){
     if(image&&mode==='T2VA')mode='I2VA';
   }
   if(!image)image=w.image||'';
+  // I2VA sees only this one start image — character sheet is generation identity, not a Writer Picture.
+  if(image&&(k==='video'||k==='extend')){
+    const note='\n\n[시작 프레임 고정] 첨부 시작 이미지가 0초 첫 프레임이다. 같은 장소·조명·의상·구도에서 요청한 행동만 이어가라. 다른 방으로 바꾸거나 새 배경을 만들지 마라.';
+    const node=graph[promptNode];
+    if(node&&typeof node.inputs?.value==='string')node.inputs.value=(node.inputs.value||'')+note;
+  }
   const inputs={brief:[promptNode,0],model_id:w.model,mode,thinking:w.thinking==='on',
     auto_vram:w.autoVram!=='off',aspect_ratio:format.ratio,duration_seconds:format.seconds,...filmingInputs(d)};
   if(mode!=='T2VA'){
