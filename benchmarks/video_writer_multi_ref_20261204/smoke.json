@@ -1,0 +1,24 @@
+{
+  "checks": {
+    "mjs_reference_mode": true,
+    "mjs_image_2": true,
+    "mjs_picture_roles": true,
+    "mjs_sheet_from_node4": true,
+    "html_cache_bust": true,
+    "asset_no_store": true,
+    "queued_image_2": true,
+    "queued_force_reference": true,
+    "queued_first_role": true
+  },
+  "live": {
+    "system_stats": 200,
+    "served_mjs": 200,
+    "served_image_2": true,
+    "served_roles": true,
+    "mobile_html": 200,
+    "html_bust_live": true,
+    "writer_has_image_2": true,
+    "system_stats_after": 200
+  },
+  "ok": true
+}

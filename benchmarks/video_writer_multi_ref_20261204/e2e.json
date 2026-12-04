@@ -1,0 +1,20 @@
+{
+  "writer_prompt_id": "34bea2db-691e-43c8-b3f4-0c81b2302423",
+  "writer_status": "success",
+  "writer_ok_subway": true,
+  "writer_better_not_living_room": true,
+  "writer_snippet": "subject_definitions:\n<Subject 1> is the woman from <Picture 1> and <Picture 2>, possessing long dark hair, a white button-down shirt with a deep neckline, a black mini skirt, and black high heels.\n<Subject 2> is a man whose identity is defined by the action of approaching the woman, wearing a dark suit.\n<Subject 3> is the subway interior environment from <Picture 1>, featuring metallic seating and a pillar with yellow and black striped caution tape.\n\nsummary: The first frame at 0 seconds matches",
+  "video_prompt_id": "4ff9e9c3-6550-4d4d-bf32-8dadb1443419",
+  "video_status": "success",
+  "mses": {
+    "0": 9.0,
+    "12": 28.8,
+    "24": 32.9,
+    "48": 662.2,
+    "72": 3511.3,
+    "100": 3252.7
+  },
+  "early_hold_ok": true,
+  "before_f24_mse": 10410.8,
+  "adopt_multi_image": true
+}

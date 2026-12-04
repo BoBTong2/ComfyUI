@@ -60,7 +60,8 @@ async def continuity_page(_request):
 
 @ROUTES.get("/mobile/{asset:studio.css|studio.mjs|continuity.mjs}")
 async def asset(request):
-    return web.FileResponse(ROOT / request.match_info["asset"], headers={"Cache-Control":"no-cache"})
+    # no-store: phones otherwise keep a stale studio.mjs and skip Writer start-image wiring.
+    return web.FileResponse(ROOT / request.match_info["asset"], headers={"Cache-Control":"no-store, max-age=0"})
 
 
 @ROUTES.get("/mobile/config/{key:image|image_h3|video|extend|edit|edit_qwen|edit_h3|face_fix}")

@@ -1861,8 +1861,10 @@ function draw(){
       const w=drafts.writer||defaults('writer');
       const videoStart=k==='video'&&d.branch==='ref'
         ?((d.frameUse||'first')==='last'?(d.last||d.image):d.image):'';
-      const source=videoStart?'이 영상의 시작 이미지 · '+(d.imageSelectedFile?.label||d.lastSelectedFile?.label||videoStart.split('/').pop()):
-        w.wmode==='T2VA'?'텍스트':w.image?'Writer 이미지 · '+(w.imageSelectedFile?.label||w.image.split('/').pop()):
+      const sheetHint=(d.useSheet&&isAttachedSheet(d.sheet))||d.person;
+      const source=videoStart
+        ?(sheetHint?'시작 프레임 + 캐릭터 시트 · Reference':'이 영상의 시작 이미지 · '+(d.imageSelectedFile?.label||d.lastSelectedFile?.label||videoStart.split('/').pop()))
+        :w.wmode==='T2VA'?'텍스트':w.image?'Writer 이미지 · '+(w.imageSelectedFile?.label||w.image.split('/').pop()):
         w.wmode==='I2VA'?'이 영상의 시작 이미지':'Writer에서 참조 이미지 선택 필요';
       const hint=el('p','예약 순서가 되면 Writer가 작성합니다. '+source+' · Thinking '+(w.thinking==='on'?'켬':'끔'),'hint');
       hint.id='writer-queue-help';check.setAttribute('aria-describedby',hint.id);p.append(hint);
@@ -2204,13 +2206,19 @@ async function attachQueuedWriter(graph,k,d){
   const format=await writerFormat(k,d),promptNode=k==='video'?'1':'2';
   // Prefer the job's attached start/end frame over a stale Writer-tab image.
   // Match H3Direct's `image` when present so Writer vision cannot invent another place.
-  let mode=w.wmode,image='';
+  let mode=w.wmode,image='',sheet='';
   if(k==='video'&&d.branch==='ref'){
     const frameUse=d.frameUse||'first';
     image=(frameUse==='last'?(d.last||d.image):d.image)||'';
     const locked=graph[4]?.inputs?.image;
     if(typeof locked==='string'&&locked&&locked!==emptyImage)image=locked;
-    if(image&&mode==='T2VA')mode='I2VA';
+    const personOn=!!graph[4]?.inputs?.person;
+    const personFile=graph[4]?.inputs?.person_image;
+    if(personOn&&typeof personFile==='string'&&personFile&&personFile!==emptyImage)sheet=personFile;
+    else if(d.useSheet&&isAttachedSheet(d.sheet))sheet=d.sheet;
+    else if(d.person)sheet=d.person;
+    if(image&&sheet)mode='Reference';
+    else if(image&&mode==='T2VA')mode='I2VA';
   }else if(k==='extend'){
     image=(d.restore==='2'&&d.manual)?d.manual:'';
     if(!image&&d.video){
@@ -2219,9 +2227,13 @@ async function attachQueuedWriter(graph,k,d){
     if(image&&mode==='T2VA')mode='I2VA';
   }
   if(!image)image=w.image||'';
-  // I2VA sees only this one start image — character sheet is generation identity, not a Writer Picture.
+  // Role labels for Writer: start = place/framing, sheet = identity only.
   if(image&&(k==='video'||k==='extend')){
-    const note='\n\n[시작 프레임 고정] 첨부 시작 이미지가 0초 첫 프레임이다. 같은 장소·조명·의상·구도에서 요청한 행동만 이어가라. 다른 방으로 바꾸거나 새 배경을 만들지 마라.';
+    const note=sheet
+      ?('\n\n[참조 역할] <Picture 1>=시작 프레임(장소·구도·조명·의상 배치 고정, 0초 첫 장면). '
+        +'<Picture 2>=캐릭터 시트(얼굴·체형·의상 정체성만; 시트 배경·포즈·레이아웃 복사 금지). '
+        +'전체 클립을 <Picture 1>과 같은 장소에서 이어가고, 다른 방으로 바꾸지 마라.')
+      :('\n\n[시작 프레임 고정] 첨부 시작 이미지가 0초 첫 프레임이다. 같은 장소·조명·의상·구도에서 요청한 행동만 이어가라. 다른 방으로 바꾸거나 새 배경을 만들지 마라.');
     const node=graph[promptNode];
     if(node&&typeof node.inputs?.value==='string')node.inputs.value=(node.inputs.value||'')+note;
   }
@@ -2230,7 +2242,13 @@ async function attachQueuedWriter(graph,k,d){
   if(mode!=='T2VA'){
     if(!image)throw Error('Writer 탭에서 프롬프트에 사용할 이미지를 선택하세요.');
     const imageId=String(Number(id)+1);
-    graph[imageId]={class_type:'LoadImage',inputs:{image}};inputs.image=[imageId,0];
+    graph[imageId]={class_type:'LoadImage',inputs:{image},_meta:{title:'Writer · 시작 프레임'}};
+    inputs.image=[imageId,0];
+    if(sheet&&mode==='Reference'){
+      const sheetId=String(Number(id)+2);
+      graph[sheetId]={class_type:'LoadImage',inputs:{image:sheet},_meta:{title:'Writer · 캐릭터 시트'}};
+      inputs.image_2=[sheetId,0];
+    }
   }
   if(k==='extend'){
     // Gate restoration and sheet generation on the same Writer job as the new segment.
