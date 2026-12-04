@@ -58,8 +58,7 @@ def results_db_path():
     return Path(folder_paths.get_user_directory()) / "phone_studio_recent.sqlite3"
 
 
-def results_db():
-    db = sqlite3.connect(results_db_path())
+def ensure_results_schema(db):
     db.execute(
         """CREATE TABLE IF NOT EXISTS results
            (id TEXT PRIMARY KEY,
@@ -71,10 +70,111 @@ def results_db():
             outputs_count INTEGER,
             preview_json TEXT,
             outputs_json TEXT,
-            error_json TEXT)"""
+            error_json TEXT,
+            settings_json TEXT)"""
     )
+    columns = {row[1] for row in db.execute("PRAGMA table_info(results)")}
+    if "settings_json" not in columns:
+        db.execute("ALTER TABLE results ADD COLUMN settings_json TEXT")
     db.execute("CREATE INDEX IF NOT EXISTS results_ended ON results(ended DESC, id DESC)")
+
+
+def results_db():
+    db = sqlite3.connect(results_db_path())
+    ensure_results_schema(db)
     return db
+
+
+def _literal_input(graph, value, depth=0):
+    if depth > 6 or not isinstance(graph, dict):
+        return value if isinstance(value, (str, int, float, bool)) or value is None else None
+    if not (isinstance(value, list) and len(value) == 2 and str(value[0]) in graph and isinstance(value[1], int)):
+        return value if isinstance(value, (str, int, float, bool)) or value is None else None
+    node = graph.get(str(value[0])) or {}
+    inputs = node.get("inputs") or {}
+    class_type = str(node.get("class_type") or "")
+    if class_type.startswith("Primitive") or class_type.startswith("easy "):
+        return _literal_input(graph, inputs.get("value"), depth + 1)
+    return None
+
+
+def _settings_from_graph(graph, extra=None):
+    """Best-effort summary for older jobs that never stored a draft snapshot."""
+    if not isinstance(graph, dict):
+        return None
+    extra = extra if isinstance(extra, dict) else {}
+    prompts = []
+    loras = []
+    sampling = {}
+    models = []
+
+    def add_prompt(label, text):
+        if not isinstance(text, str):
+            return
+        text = text.strip()
+        if text and not any(item.get("text") == text for item in prompts):
+            prompts.append({"label": label, "text": text})
+
+    for node in graph.values():
+        if not isinstance(node, dict):
+            continue
+        inputs = node.get("inputs") or {}
+        class_type = str(node.get("class_type") or "")
+        if class_type == "LoraLoaderModelOnly" and isinstance(inputs.get("lora_name"), str):
+            strength = inputs.get("strength_model")
+            entry = {"name": inputs["lora_name"]}
+            if isinstance(strength, (int, float)):
+                entry["strength"] = strength
+            loras.append(entry)
+        if class_type in ("CLIPTextEncode", "KreaSheetTextEncode"):
+            add_prompt("생성 프롬프트", _literal_input(graph, inputs.get("text")))
+        if class_type in ("MiniMaxH3ImageConditioning", "PH3ImageConditioning", "H3ContinuationConditioning") or class_type.startswith("H3Direct"):
+            add_prompt("입력 프롬프트", _literal_input(graph, inputs.get("prompt")))
+        if class_type == "H3QueuedImagePromptWriter":
+            add_prompt("입력한 장면", _literal_input(graph, inputs.get("brief")))
+        if class_type == "H3QueuedPromptWriter":
+            add_prompt("입력한 행동", _literal_input(graph, inputs.get("brief")))
+        if class_type in ("KSampler", "KreaSheetKSampler"):
+            for key in ("seed", "steps", "cfg", "denoise", "sampler_name", "scheduler"):
+                value = inputs.get(key)
+                if isinstance(value, (int, float, str)):
+                    sampling[key] = value
+        if isinstance(inputs.get("unet_name"), str):
+            models.append(inputs["unet_name"])
+
+    brief = str(extra.get("phone_studio_brief") or "").strip()
+    if brief:
+        add_prompt("요약", brief)
+    english = str(extra.get("phone_studio_edit_english") or "").strip()
+    if english:
+        add_prompt("영문 편집 지시", english)
+    if not (prompts or loras or sampling or models):
+        return None
+    return {
+        "version": 1,
+        "source": "graph",
+        "mode": None,
+        "draft": None,
+        "summary": {
+            "prompts": prompts,
+            "loras": loras,
+            "sampling": sampling,
+            "models": models,
+            "edit_engine": extra.get("phone_studio_edit_engine"),
+        },
+    }
+
+
+def _settings_from_extra(extra, graph=None):
+    if not isinstance(extra, dict):
+        extra = {}
+    raw = extra.get("phone_studio_settings")
+    if isinstance(raw, dict) and raw:
+        payload = dict(raw)
+        payload.setdefault("version", 1)
+        payload.setdefault("source", "draft")
+        return payload
+    return _settings_from_graph(graph, extra)
 
 
 def failure_db():
@@ -113,6 +213,15 @@ def _compact_outputs(outputs):
     return items
 
 
+def _encode_settings(settings):
+    if not isinstance(settings, dict) or not settings:
+        return None
+    try:
+        return json.dumps(settings, ensure_ascii=False)
+    except Exception:
+        return None
+
+
 def _job_row_from_history(prompt_id, history_item):
     job = normalize_history_item(prompt_id, history_item, include_outputs=False)
     status = job.get("status")
@@ -128,6 +237,7 @@ def _job_row_from_history(prompt_id, history_item):
     outputs = history_item.get("outputs") or {}
     preview = job.get("preview_output")
     error = job.get("execution_error")
+    settings = _settings_from_extra(extra, graph)
     return {
         "id": prompt_id,
         "status": status,
@@ -139,6 +249,7 @@ def _job_row_from_history(prompt_id, history_item):
         "preview_json": json.dumps(preview, ensure_ascii=False) if preview else None,
         "outputs_json": json.dumps(_compact_outputs(outputs), ensure_ascii=False),
         "error_json": json.dumps(error, ensure_ascii=False) if error else None,
+        "settings_json": _encode_settings(settings),
     }
 
 
@@ -148,8 +259,8 @@ def upsert_result(row):
     with closing(results_db()) as db, db:
         db.execute(
             """INSERT INTO results
-               (id, status, title, brief, create_time, ended, outputs_count, preview_json, outputs_json, error_json)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               (id, status, title, brief, create_time, ended, outputs_count, preview_json, outputs_json, error_json, settings_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(id) DO UPDATE SET
                  status=excluded.status,
                  title=excluded.title,
@@ -159,11 +270,13 @@ def upsert_result(row):
                  outputs_count=excluded.outputs_count,
                  preview_json=excluded.preview_json,
                  outputs_json=excluded.outputs_json,
-                 error_json=excluded.error_json""",
+                 error_json=excluded.error_json,
+                 settings_json=COALESCE(excluded.settings_json, results.settings_json)""",
             (
                 row["id"], row["status"], row.get("title"), row.get("brief"),
                 row.get("create_time"), row["ended"], row.get("outputs_count") or 0,
                 row.get("preview_json"), row.get("outputs_json"), row.get("error_json"),
+                row.get("settings_json"),
             ),
         )
         cutoff = int(time.time() * 1000) - RETENTION_DAYS * DAY_MS
@@ -180,6 +293,9 @@ def save_failure(item, messages):
         node = f"#{error['node_id']} {node}".strip()
     reason = str(error.get("exception_message") or error.get("exception_type") or "서버에 상세 오류가 기록되지 않았습니다.").strip()
     ended = error.get("timestamp") or int(time.time() * 1000)
+    graph = item[2] if isinstance(item, (list, tuple)) and len(item) > 2 and isinstance(item[2], dict) else {}
+    extra = item[3] if isinstance(item, (list, tuple)) and len(item) > 3 and isinstance(item[3], dict) else {}
+    settings = _settings_from_extra(extra, graph)
     with closing(failure_db()) as db, db:
         db.execute("INSERT OR IGNORE INTO failures VALUES (?, ?, ?, ?, ?)",
                    (job["id"], job["title"], ended, node, reason))
@@ -194,6 +310,7 @@ def save_failure(item, messages):
         "preview_json": None,
         "outputs_json": "[]",
         "error_json": json.dumps(error, ensure_ascii=False) if error else None,
+        "settings_json": _encode_settings(settings),
     })
 
 
@@ -248,14 +365,21 @@ def sync_history_into_results(queue):
     if not history:
         return
     with closing(results_db()) as db:
-        known = {row[0] for row in db.execute("SELECT id FROM results")}
+        known = {
+            row[0]: row[1]
+            for row in db.execute("SELECT id, settings_json FROM results")
+        }
     for prompt_id, history_item in history.items():
-        if prompt_id in known:
-            continue
         try:
+            if prompt_id in known and known[prompt_id]:
+                continue
             row = _job_row_from_history(prompt_id, history_item)
-            if row:
-                upsert_result(row)
+            if not row:
+                continue
+            # Insert new rows, or backfill settings onto existing rows that lack them.
+            if prompt_id in known and not row.get("settings_json"):
+                continue
+            upsert_result(row)
         except Exception:
             logging.exception("Could not sync history item %s", prompt_id)
 
@@ -273,6 +397,8 @@ def row_to_job(row):
     preview = _decode_json(row["preview_json"], None)
     outputs = _decode_json(row["outputs_json"], [])
     error = _decode_json(row["error_json"], None)
+    keys = row.keys() if hasattr(row, "keys") else ()
+    settings = _decode_json(row["settings_json"] if "settings_json" in keys else None, None)
     return {
         "id": row["id"],
         "status": row["status"],
@@ -284,6 +410,7 @@ def row_to_job(row):
         "preview_output": preview,
         "archived_outputs": outputs,
         "execution_error": error,
+        "studio_settings": settings,
         "persisted": True,
     }
 
