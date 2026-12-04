@@ -268,8 +268,29 @@ class KreaSheetKSampler:
         return int(round(box[0])), int(round(box[1])), int(round(box[2])), int(round(box[3])), lm
 
     @staticmethod
+    def _match_lab_stats(src_rgb, dst_rgb, src_mask, dst_mask):
+        """Match source skin mean/std in Lab to destination so the blend keeps body lighting."""
+        import cv2
+        import numpy as np
+
+        src_lab = cv2.cvtColor(src_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+        dst_lab = cv2.cvtColor(dst_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+        sm = src_mask > 0.5
+        dm = dst_mask > 0.5
+        if sm.sum() < 32 or dm.sum() < 32:
+            return src_rgb
+        out = src_lab.copy()
+        for c in range(3):
+            s = src_lab[..., c][sm]
+            d = dst_lab[..., c][dm]
+            s_std = float(s.std()) + 1e-5
+            d_std = float(d.std()) + 1e-5
+            out[..., c] = (src_lab[..., c] - float(s.mean())) * (d_std / s_std) + float(d.mean())
+        return cv2.cvtColor(np.clip(out, 0, 255).astype(np.uint8), cv2.COLOR_LAB2RGB)
+
+    @staticmethod
     def paste_open_face(sheet, open_portrait, x0, x1):
-        """Paste a tight open-eye face crop onto the body panel, scaled by inter-eye distance."""
+        """Blend open-eye identity into the body face with skin-tone match + MIXED_CLONE lighting."""
         import cv2
         import numpy as np
         import torch
@@ -287,44 +308,52 @@ class KreaSheetKSampler:
         dst_eye = float(np.linalg.norm(dlm[0] - dlm[1]))
         if src_eye < 1 or dst_eye < 1:
             return sheet
-        scale = dst_eye / src_eye
-        # Crop a face oval from the portrait (eyes/nose/mouth), not the whole headshot square.
-        pad = int(round(0.35 * max(sw, sh)))
-        y0s, y1s = max(0, sy - pad), min(portrait.shape[0], sy + sh + int(round(0.45 * pad)))
-        x0s, x1s = max(0, sx - pad), min(portrait.shape[1], sx + sw + pad)
-        crop = portrait[y0s:y1s, x0s:x1s]
-        if crop.size == 0:
+        # Similarity warp keeps proportions; then color-match to the body face before cloning.
+        matrix, _ = cv2.estimateAffinePartial2D(
+            slm[:3].astype(np.float32), dlm[:3].astype(np.float32), method=cv2.LMEDS)
+        if matrix is None:
+            scale = dst_eye / src_eye
+            cx, cy = float(slm[2, 0]), float(slm[2, 1])
+            matrix = np.float32([
+                [scale, 0.0, float(dlm[2, 0]) - scale * cx],
+                [0.0, scale, float(dlm[2, 1]) - scale * cy],
+            ])
+        warped = cv2.warpAffine(
+            portrait, matrix, (w, h), flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_REFLECT_101)
+        # Inner identity oval + wider soft rim so jaw/neck keep body lighting (no hard mask edge).
+        cx = int(round(dx + dw / 2))
+        cy = int(round(dy + dh * 0.48))
+        rx = max(2, int(round(dw * 0.48)))
+        ry = max(2, int(round(dh * 0.55)))
+        src_oval = np.zeros((h, w), np.float32)
+        dst_skin = np.zeros((h, w), np.float32)
+        cv2.ellipse(src_oval, (cx, cy), (rx, ry), 0, 0, 360, 1.0, -1)
+        # Cheek/forehead ring on the body for Lab stats (avoid eyes/mouth).
+        cv2.ellipse(dst_skin, (cx, cy), (int(rx * 1.05), int(ry * 1.05)), 0, 0, 360, 1.0, -1)
+        eye_kill = np.zeros((h, w), np.uint8)
+        for ex, ey in (dlm[0], dlm[1], dlm[2], dlm[3], dlm[4]):
+            cv2.circle(eye_kill, (int(round(ex)), int(round(ey))), max(2, dw // 10), 1, -1)
+        dst_skin = np.clip(dst_skin - eye_kill.astype(np.float32), 0, 1)
+        matched = KreaSheetKSampler._match_lab_stats(warped, panel, src_oval, dst_skin)
+        clone_mask = np.zeros((h, w), np.uint8)
+        cv2.ellipse(clone_mask, (cx, cy), (rx, ry), 0, 0, 360, 255, -1)
+        # Shrink a couple of pixels so seamlessClone has a stable interior.
+        k = max(3, (min(rx, ry) // 8) | 1)
+        clone_mask = cv2.erode(clone_mask, np.ones((k, k), np.uint8), iterations=1)
+        if clone_mask.max() == 0:
             return sheet
-        new_w = max(8, int(round(crop.shape[1] * scale)))
-        new_h = max(8, int(round(crop.shape[0] * scale)))
-        fitted = cv2.resize(crop, (new_w, new_h), interpolation=cv2.INTER_LANCZOS4)
-        # Align crop so the nose lands on the destination nose.
-        nose = slm[2]
-        local_nose = ((nose[0] - x0s) * scale, (nose[1] - y0s) * scale)
-        paste_x = int(round(dlm[2, 0] - local_nose[0]))
-        paste_y = int(round(dlm[2, 1] - local_nose[1]))
-        canvas = panel.copy()
-        x0p, y0p = max(0, paste_x), max(0, paste_y)
-        x1p, y1p = min(w, paste_x + new_w), min(h, paste_y + new_h)
-        if x1p - x0p < 8 or y1p - y0p < 8:
-            return sheet
-        src_x0, src_y0 = x0p - paste_x, y0p - paste_y
-        patch = fitted[src_y0:src_y0 + (y1p - y0p), src_x0:src_x0 + (x1p - x0p)]
-        # Soft face oval only — no box stretch, no NORMAL_CLONE smear.
-        face_pad = int(round(0.22 * max(dw, dh)))
-        mask_full = np.zeros((h, w), np.float32)
-        cv2.ellipse(
-            mask_full,
-            (int(round(dx + dw / 2)), int(round(dy + dh / 2))),
-            (max(1, dw // 2 + face_pad // 2), max(1, dh // 2 + face_pad // 2)),
-            0, 0, 360, 1.0, -1)
-        mask_full = cv2.GaussianBlur(mask_full, (0, 0), sigmaX=max(1.2, dw * 0.06))
-        region = mask_full[y0p:y1p, x0p:x1p][..., None]
-        canvas[y0p:y1p, x0p:x1p] = np.clip(
-            patch.astype(np.float32) * region + canvas[y0p:y1p, x0p:x1p].astype(np.float32) * (1.0 - region),
-            0, 255).astype(np.uint8)
+        # MIXED_CLONE keeps destination shading/texture so it does not read as a pasted mask.
+        try:
+            blended = cv2.seamlessClone(matched, panel, clone_mask, (cx, cy), cv2.MIXED_CLONE)
+        except cv2.error:
+            # Fallback: soft Lab-matched alpha with body lighting still visible at the rim.
+            soft = cv2.GaussianBlur(src_oval, (0, 0), sigmaX=max(1.5, dw * 0.08))
+            soft = np.clip(soft * 0.72, 0, 0.72)[..., None]
+            blended = np.clip(
+                matched.astype(np.float32) * soft + panel.astype(np.float32) * (1.0 - soft), 0, 255
+            ).astype(np.uint8)
         out = sheet.clone()
-        out[0, :, x0:x1, :3] = torch.from_numpy(canvas.astype(np.float32) / 255.0).to(
+        out[0, :, x0:x1, :3] = torch.from_numpy(blended.astype(np.float32) / 255.0).to(
             device=sheet.device, dtype=sheet.dtype)
         return out
 
@@ -431,8 +460,9 @@ class KreaSheetKSampler:
                 "Left: large front-facing head-and-shoulders portrait with both eyes open looking at the camera. "
                 "Middle: natural full-length frontal standing portrait, crown to soles, clear contrapposto weight "
                 "shift, soft free knee, relaxed arms with a little space from the torso, eyes open looking at the "
-                "camera. Copy the left portrait's facial identity onto this front body — same eye spacing, nose and "
-                "jaw — without stretching, smearing or miniaturizing the face. "
+                "camera. The front-body face must look like the same living person as the left portrait — matching "
+                "features — but continuous with this body's skin tone, soft studio lighting and neck; do not look "
+                "like a separate face cutout or mask glued onto the head. "
                 "Right: full-length view from directly behind — nape, back of outfit and heels, face hidden, head "
                 "facing straight away (not a profile turn). "
                 + STANDING_POSE + FRONT_FACING + SHEET_BACKDROP +
