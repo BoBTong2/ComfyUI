@@ -8,21 +8,22 @@ NONE = "없음 · 원작 방식"
 SINGLE = "한 장으로 생성"
 SEPARATE = "세 시점 따로 생성"
 SINGLE_LAYOUT = (
-    "Landscape photographic model sheet. A large beauty headshot of the subject at the LEFT, a small "
+    "Landscape photographic model sheet on a pure white seamless studio backdrop. A large beauty headshot of the subject at the LEFT, a small "
     "standing full-length FRONT view in the MIDDLE with the entire head and face visible, and a full-length BACK view at the RIGHT. "
     "Photograph both standing views from the same camera distance and height, crown to soles, knees straight. "
-    "Align both shoulder lines and both pairs of shoes. Leave grey wall above both heads and floor below the shoes. Both pairs of shoes and their shadows "
+    "Align both shoulder lines and both pairs of shoes. Leave white wall above both heads and white floor below the shoes. Both pairs of shoes and their shadows "
     "are surrounded by floor on all sides. Matching scale and outfit. Middle: squared shoulders and hips, both "
-    "knees and toes facing the viewer. Right: head squarely aligned with shoulders, nose pointing straight away "
+    "knees and toes facing the viewer, both eyes open looking straight at the camera. Right: head squarely aligned with shoulders, nose pointing straight away "
     "from the lens, only the back of the hair and nape visible, back of the same outfit, heels facing viewer. "
-    "Left: head and collarbones at much larger scale. Softly lit continuous grey sweep, no writing or boxes."
+    "Left: head and collarbones at much larger scale, both eyes open looking straight into the lens. Soft even light, pure white sweep, no writing or boxes."
 )
 LAYOUTS = {
     SHEET: ("A studio character reference sheet of the same person and outfit in exactly three adjacent "
-            "equal-width photographs. Left: a close frontal portrait from crown to collarbones. Middle: "
+            "equal-width photographs on a pure white seamless backdrop. Left: a close frontal portrait from crown to collarbones, "
+            "both eyes open looking straight at the camera. Middle: "
             "front clothing view from the base of the neck to both shoes, with the head entirely outside the frame. Only the left view shows a face. Right: full-length rear view including the back "
             "of the head and both shoes. Center each subject horizontally within their own panel with "
-            "balanced margins on both sides. Even soft lighting, plain light gray backdrop, no lettering."),
+            "balanced margins on both sides. Even soft lighting, pure white backdrop, no lettering."),
     SHEET_SCENE: ("A single finished photograph of one person in a real location — not a character sheet, "
                   "montage, three-panel layout, or plain grey studio backdrop. One camera view, natural light "
                   "and environment matching the requested action and setting."),
@@ -45,7 +46,8 @@ SHEET_BUILD_CLAUSE = (
     "\nThe attached image is a photograph of ONE person used as the identity source for a studio character sheet. "
     "Preserve their exact face (age, face shape, eyes, nose, lips, skin tone), hair (color, length, style, parting) "
     "and every visible clothing item (type, color, material, fit, footwear, accessories, jewelry). "
-    "Do not invent a different person, hair color, or wardrobe. Pose may become upright standing studio views; "
+    "Do not invent a different person, hair color, or wardrobe. Restage onto a pure white studio backdrop as upright "
+    "standing views with both eyes open looking straight at the camera in face and front panels; "
     "appearance and outfit must stay the same."
 )
 
@@ -80,12 +82,13 @@ class KreaCompositionPreset:
                 layout = SINGLE_LAYOUT
             shared = ("\nDescribe the single subject for a studio character reference in English. "
                       "Faithfully preserve facial identity and every visible clothing color and accessory from the reference photograph. "
-                      "Do not change hair color, face, age or outfit. The renderer supplies standing studio poses and a grey backdrop. "
+                      "Do not change hair color, face, age or outfit. The renderer supplies upright standing studio poses, "
+                      "open eyes looking at the camera for face/front panels, and a pure white backdrop. "
                       "Write only the character description.")
         elif preset == SHEET_SCENE:
             shared = ("\nRestage the person from the character-sheet reference into the user's requested action and setting. "
                       "Preserve facial identity from the face close-up and body, clothing and accessories from the full-body views. "
-                      "Discard the sheet's panel layout, grey studio backdrop and demonstration poses. "
+                      "Discard the sheet's panel layout, white studio backdrop and demonstration poses. "
                       "Write one natural English photograph prompt of that same person doing the requested action in the new location. "
                       "Do not describe a reference sheet.")
         if scene_request.strip():
@@ -104,13 +107,15 @@ class KreaSheetPrompt:
     CATEGORY = "Krea2"
 
     def format(self, text, layout):
-        from character_sheet_framing import STANDING_POSE
+        from character_sheet_framing import FRONT_FACING, SHEET_BACKDROP, STANDING_POSE
         if layout.strip() == SINGLE_LAYOUT:
-            text = SINGLE_LAYOUT + " " + STANDING_POSE + "Subject description: " + text
+            text = (SINGLE_LAYOUT + " " + STANDING_POSE + FRONT_FACING + SHEET_BACKDROP +
+                    "Subject description: " + text)
         elif layout.strip() == LAYOUTS[SHEET]:
             text = ("One single full-length studio photograph, one standing person seen directly from the front. "
-                    "Leave a clear margin above the head and below both shoes. Plain pale grey background. "
-                    + STANDING_POSE + "Character and clothing description: " + text +
+                    "Leave a clear margin above the head and below both shoes. "
+                    + SHEET_BACKDROP + STANDING_POSE + FRONT_FACING +
+                    "Character and clothing description: " + text +
                     " For this exposure render only the straight-on full body, head to toe, centered. "
                     "One camera view, one figure, no montage, no portrait inset.")
         return (text,)
@@ -202,12 +207,143 @@ class KreaSheetKSampler:
         return self.sheet(model, clip, vae, positive, negative, latent_image, seed, sheet_quality, reference)
 
     @staticmethod
-    def sheet(model, clip, vae, positive, negative, latent_image, seed, quality, reference=None):
-        from character_sheet_framing import STANDING_POSE
+    def whiten_studio(pixels):
+        """Paint non-person pixels pure white so the sheet backdrop is always white."""
+        from pathlib import Path
+        import numpy as np
+        import torch
+        import folder_paths
+        from PIL import Image
+        from ultralytics import YOLO
+
+        rgb = pixels[0].detach().cpu().clamp(0, 1).mul(255).round().byte().numpy()
+        seg = Path(folder_paths.models_dir) / "ultralytics/segm/person_yolov8m-seg.pt"
+        mask = np.zeros(rgb.shape[:2], dtype=bool)
+        if seg.is_file():
+            result = YOLO(str(seg)).predict(
+                Image.fromarray(rgb), device="cpu", verbose=False, retina_masks=True, classes=[0])[0]
+            if result.masks is not None:
+                for m in result.masks.data.cpu().numpy():
+                    mask |= m > 0.5
+        if not mask.any():
+            # Fallback: corner flood-fill of near-grey studio only.
+            import cv2
+            work = rgb.copy()
+            fill = np.zeros((work.shape[0] + 2, work.shape[1] + 2), np.uint8)
+            h, w = work.shape[:2]
+            for x, y in ((0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1), (w // 2, 0)):
+                seed = work[y, x]
+                if int(seed.max()) - int(seed.min()) > 14 or int(seed.mean()) < 165:
+                    continue
+                cv2.floodFill(work, fill, (x, y), (255, 255, 255),
+                              loDiff=(14, 14, 14), upDiff=(14, 14, 14),
+                              flags=4 | cv2.FLOODFILL_FIXED_RANGE)
+            return torch.from_numpy(work.astype(np.float32) / 255.0).unsqueeze(0).to(
+                device=pixels.device, dtype=pixels.dtype)
+        out = np.full_like(rgb, 255)
+        out[mask] = rgb[mask]
+        return torch.from_numpy(out.astype(np.float32) / 255.0).unsqueeze(0).to(
+            device=pixels.device, dtype=pixels.dtype)
+
+    @staticmethod
+    def _yunet_face(rgb, score=0.55):
+        from pathlib import Path
+        import cv2
+        import folder_paths
+        h, w = rgb.shape[:2]
+        scale = min(2.0, 1024 / max(h, w))
+        bgr = cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), None, fx=scale, fy=scale)
+        model = Path(folder_paths.models_dir) / "detection/face_detection_yunet_2023mar.onnx"
+        if not model.is_file():
+            return None
+        detector = cv2.FaceDetectorYN.create(str(model), "", bgr.shape[:2][::-1], score)
+        rows = detector.detect(bgr)[1]
+        if rows is None or len(rows) == 0:
+            return None
+        row = min(rows, key=lambda r: abs((r[0] + r[2] / 2) - bgr.shape[1] / 2))
+        x, y, fw, fh = [int(round(v / scale)) for v in row[:4]]
+        return x, y, fw, fh
+
+    @staticmethod
+    def paste_open_face(sheet, open_portrait, x0, x1):
+        """Replace only the face oval inside [x0:x1] with the open-eye portrait face."""
+        import cv2
+        import numpy as np
+        import torch
+
+        panel = sheet[0, :, x0:x1, :3].detach().cpu().clamp(0, 1).mul(255).round().byte().numpy()
+        portrait = open_portrait[0].detach().cpu().clamp(0, 1).mul(255).round().byte().numpy()
+        h, w = panel.shape[:2]
+        dest = KreaSheetKSampler._yunet_face(panel)
+        src = KreaSheetKSampler._yunet_face(portrait)
+        if dest is None or src is None:
+            return sheet
+        dx, dy, dw, dh = dest
+        sx, sy, sw, sh = src
+        # Slight pad so hairline/chin blend, but stay inside the face—not the whole square portrait.
+        dpad = int(round(0.12 * max(dw, dh)))
+        spad = int(round(0.08 * max(sw, sh)))
+        src_crop = portrait[max(0, sy - spad):min(portrait.shape[0], sy + sh + spad),
+                            max(0, sx - spad):min(portrait.shape[1], sx + sw + spad)]
+        x0f, y0f = max(0, dx - dpad), max(0, dy - dpad)
+        x1f, y1f = min(w, dx + dw + dpad), min(h, dy + dh + dpad)
+        box_w, box_h = x1f - x0f, y1f - y0f
+        if src_crop.size == 0 or box_w < 8 or box_h < 8:
+            return sheet
+        fitted = cv2.resize(src_crop, (box_w, box_h), interpolation=cv2.INTER_LANCZOS4)
+        mask = np.zeros(fitted.shape[:2], np.uint8)
+        cv2.ellipse(mask, (box_w // 2, box_h // 2), (box_w // 2 - 1, box_h // 2 - 1), 0, 0, 360, 255, -1)
+        center = (x0f + box_w // 2, y0f + box_h // 2)
+        blended = cv2.seamlessClone(fitted, panel, mask, center, cv2.NORMAL_CLONE)
+        out = sheet.clone()
+        out[0, :, x0:x1, :3] = torch.from_numpy(blended.astype(np.float32) / 255.0).to(
+            device=sheet.device, dtype=sheet.dtype)
+        return out
+
+    @staticmethod
+    def open_eye_portrait(face_bhwc, size, seed):
+        """Qwen face pass at denoise 1.0 — proven to open closed source eyes while keeping identity."""
         import nodes
         import numpy as np
         import torch
+        from comfy_extras.nodes_custom_sampler import SamplerCustom
+        from comfy_extras.nodes_qwen import TextEncodeQwenImage21
+        import comfy.samplers
+        from character_sheet_framing import FRONT_FACING, SHEET_BACKDROP
         from PIL import Image, ImageOps
+
+        side = max(512, min(1024, int(size) // 16 * 16))
+        face = Image.fromarray(
+            face_bhwc[0].detach().cpu().clamp(0, 1).mul(255).round().byte().numpy())
+        face = ImageOps.fit(face, (side, side), method=Image.Resampling.LANCZOS)
+        face_t = torch.from_numpy(np.array(face, dtype=np.float32) / 255.0).unsqueeze(0)
+        prompt = (
+            "Create a new photorealistic studio identity portrait of the exact person in the reference. "
+            "Straight-on eye-level headshot. PORTRAIT REQUIREMENT: head straight toward the camera, "
+            "BOTH EYES naturally OPEN, both irises and pupils clearly visible, looking directly at the camera. "
+            "Relaxed mouth, natural skin texture. "
+            + FRONT_FACING + SHEET_BACKDROP +
+            "Preserve facial proportions, eye shape and spacing, nose, lips, complexion, hairstyle length and "
+            "parting, age, earrings and collar. Do not copy closed eyes, a tilted head or invent a ponytail. "
+            "One person, no text."
+        )
+        model = nodes.NODE_CLASS_MAPPINGS["DirectImageDiffusionLoader"]().load_model(
+            "qwen-image-2.1-UC-BF16.gguf", "default")[0]
+        clip = nodes.CLIPLoader().load_clip("qwen3vl_8b_int8_convrot.safetensors", "qwen_image")[0]
+        vae = nodes.VAELoader().load_vae("qwen_image_2.1_vae_bf16.safetensors")[0]
+        pos, neg, latent = TextEncodeQwenImage21.execute(
+            clip, prompt, "", vae, resolution=0, images={"image_1": face_t}).args
+        # Full denoising schedule (same pattern as sheet face-detail open-eye passes).
+        sigmas = torch.tensor([1., .978453, .95418, .926626, .89508, .845148, .704534, .414568, 0.])
+        samples = SamplerCustom.execute(
+            model, True, seed, 1.0, pos, neg, comfy.samplers.sampler_object("euler"), sigmas, latent).args[0]
+        return nodes.VAEDecode().decode(vae, samples)[0][..., :3]
+
+    @staticmethod
+    def sheet(model, clip, vae, positive, negative, latent_image, seed, quality, reference=None):
+        from character_sheet_framing import FRONT_FACING, SHEET_BACKDROP, STANDING_POSE
+        import nodes
+        from PIL import Image
 
         samples = latent_image["samples"]
         if samples.shape[0] > 1:
@@ -216,89 +352,111 @@ class KreaSheetKSampler:
                        for i, sample in enumerate(samples)]
             return ({"samples": torch.cat(results)},)
         h, w = [side * 8 for side in samples.shape[-2:]]
-        # A small or very wide output must still have enough working pixels for a whole person.
-        unit = max(16, min(32, round(min(w / 3, h * 2 / 3) / 32)))
-        body_size = (unit * 32, unit * 48)
-        head_side = unit * 48
         detail = quality == "20+12스텝"
+        sheet_dims = (max(64, (w // 16) * 16), max(64, (h // 16) * 16))
+        head_side = max(64, min(sheet_dims) // 16 * 16)
 
-        def render(view_model, pos, neg, latent, view_seed):
+        def render(view_model, pos, neg, latent, view_seed, denoise=1.0):
             sampler = nodes.KSampler()
-            def draw(source, steps, denoise):
+            def draw(source, steps, strength):
                 result, = sampler.sample(view_model, view_seed, steps, 1.0, "euler", "simple",
-                                         pos, neg, source, denoise)
+                                         pos, neg, source, strength)
                 return nodes.VAEDecode().decode(vae, result)[0][..., :3]
-            pixels = draw(latent, 20, 1.0)
+            pixels = draw(latent, 20, denoise)
             if detail:
                 enlarged, = nodes.ImageScaleBy().upscale(pixels, "lanczos", 1.5)
                 latent, = nodes.VAEEncode().encode(vae, enlarged)
                 return draw(latent, 12, 0.15)
             return pixels
 
-        def edit(plan, offset):
+        def edit(plan, offset, denoise=None):
             encoder = nodes.NODE_CLASS_MAPPINGS["StoryImageConditioning"]()
-            patched, pos, neg, latent, _ = encoder.encode(plan, "Krea 2 Turbo", model, clip, vae)
-            return render(patched, pos, neg, latent, (seed + offset) % (2**64))
+            patched, pos, neg, latent, plan_denoise = encoder.encode(plan, "Krea 2 Turbo", model, clip, vae)
+            return render(patched, pos, neg, latent, (seed + offset) % (2**64),
+                          denoise if denoise is not None else plan_denoise)
 
         identity = reference[..., :3] if reference is not None else None
         if identity is not None:
-            # Front / portrait / back restage from the uploaded photo. edit_strength keeps the
-            # reference latent as the start so face/outfit do not drift to a text paraphrase.
+            # 1) Open-eye identity portrait from empty latent so closed source eyes are not locked.
+            # 2) One full-sheet edit using that portrait + clothing board (single SaveImage canvas).
             portrait_plan = nodes.NODE_CLASS_MAPPINGS["H3SheetPortraitPlan"]()
-            head, _subject = portrait_plan.prepare(
+            head, subject = portrait_plan.prepare(
                 identity, 0,
                 portrait_plan.PROMPT +
-                " Keep the exact face from the reference crop. Preserve the same shirt collar openness, "
-                "buttoning, earrings and hair parting. Do not invent a different person.")
-            head["dims"] = (head_side, head_side)
-            head["edit_strength"] = 0.65
-            face = head["refs"][0]
-            body_refs = [identity, face]
-            front = edit({
-                "refs": body_refs, "dims": body_size, "restage_person": True,
-                "edit_strength": 0.88,
-                "prompt": ("A single full-length studio photograph of the exact person in the references, "
-                           "standing straight toward the camera on a plain light grey backdrop. "
-                           "Use reference two for the face. Preserve hair, and the same clothing, colors, "
-                           "footwear, jewelry and accessories from reference one, including how open the shirt is. "
-                           "Center the figure from crown to soles with clear margins. " + STANDING_POSE),
-            }, 0)
-            portrait = edit(head, 1)
-            rear = edit({
-                "refs": body_refs, "dims": body_size, "restage_person": True,
-                "edit_strength": 0.92,
-                "prompt": ("Turn the exact person in the references completely away from the camera. "
-                           "A single full-length photograph taken directly behind them. Show the back of their head, "
-                           "the back of the same outfit and the heels of both shoes. Their face is hidden. "
-                           "Center the standing figure from head to toe with clear margins on a plain light grey "
-                           "studio backdrop. Preserve hair color/style and every clothing detail. " + STANDING_POSE),
-            }, 2)
-        else:
-            empty = nodes.EmptyLatentImage().generate(*body_size, 1)[0]
-            front = render(model, positive, negative, empty, seed)
-            portrait_plan = nodes.NODE_CLASS_MAPPINGS["H3SheetPortraitPlan"]()
-            # The full-body shot is centered. Search its upper half to retain small facial landmarks.
-            upper = front[:, :front.shape[1] // 2]
-            head, _ = portrait_plan.prepare(upper, 0, portrait_plan.PROMPT)
-            head["dims"] = (head_side, head_side)
-            portrait = edit(head, 1)
-            rear = edit({
-                "refs": [front], "dims": body_size, "restage_person": True,
-                "prompt": ("Turn the same person completely away from the camera. A single full-length photograph "
-                           "taken directly behind them. Show the back of their head, the back of the same outfit "
-                           "and the heels of both shoes. Their face is hidden. Center the standing figure from "
-                           "head to toe with clear margins on a plain light grey studio backdrop. " + STANDING_POSE),
-            }, 2)
-        if detail:
-            w, h = w * 3 // 2, h * 3 // 2
-        canvas = Image.new("RGB", (w, h), (210, 210, 210))
-        for index, image in enumerate((portrait, front, rear)):
-            panel = Image.fromarray(image[0].detach().cpu().clamp(0, 1).mul(255).round().byte().numpy())
-            left, right = index * w // 3, (index + 1) * w // 3
-            panel = ImageOps.contain(panel, (right - left, h), Image.Resampling.LANCZOS)
-            canvas.paste(panel, (left + (right - left - panel.width) // 2, (h - panel.height) // 2))
-        pixels = torch.from_numpy(np.array(canvas, dtype=np.float32) / 255).unsqueeze(0)
-        return nodes.VAEEncode().encode(vae, pixels)
+                " Keep the exact face shape, age, skin, nose, lips, earrings and hair length/parting. "
+                "Do not put the hair in a ponytail unless the reference already shows one. "
+                "Both eyes must be open and looking into the lens.")
+            face_crop = head["refs"][0]
+            open_portrait = KreaSheetKSampler.whiten_studio(
+                KreaSheetKSampler.open_eye_portrait(face_crop, head_side, seed))
+            face_pil = Image.fromarray(
+                open_portrait[0].detach().cpu().clamp(0, 1).mul(255).round().byte().numpy())
+            _closed_face, body = subject
+            body_pil = body if isinstance(body, Image.Image) else Image.fromarray(
+                identity[0].detach().cpu().clamp(0, 1).mul(255).round().byte().numpy())
+            body_plan, _ = nodes.NODE_CLASS_MAPPINGS["H3SheetBodyPlans"]().prepare(
+                (face_pil, body_pil.convert("RGB")), SINGLE)
+            body_plan["dims"] = sheet_dims
+            body_plan["prompt"] = (
+                "Turn the three placeholders in the first reference into three studio photographs of the one person "
+                "in the second reference, as one finished character sheet. "
+                "Left: large front-facing head-and-shoulders portrait with both eyes open looking at the camera. "
+                "Middle: full-length frontal standing photograph, crown to soles, eyes open looking at the camera. "
+                "Right: full-length view from directly behind — nape, back of outfit and heels, face hidden. "
+                + STANDING_POSE + FRONT_FACING + SHEET_BACKDROP +
+                "Use the open-eyed portrait on the left of the second reference for face and hair; use the clothing "
+                "photo on its right for wardrobe and build, including how open the shirt is. "
+                "Keep the same hair length and parting — no new ponytail. "
+                "Align both standing views at the same scale. No other subjects, lettering, borders or props."
+            )
+            body_plan["edit_strength"] = 0.95
+            sheet = KreaSheetKSampler.whiten_studio(edit(body_plan, 1))
+            # Rebuild a clean three-panel canvas: Qwen open-eye portrait | front | back.
+            import numpy as np
+            import torch
+            from pathlib import Path
+            import folder_paths
+            from PIL import ImageOps
+            from ultralytics import YOLO
+            left_w = sheet.shape[2] // 3
+            mid_w = 2 * left_w
+            sheet = KreaSheetKSampler.paste_open_face(sheet, open_portrait, left_w, mid_w)
+            h_px, w_px = int(sheet.shape[1]), int(sheet.shape[2])
+            panel_w = w_px // 3
+            canvas = Image.new("RGB", (w_px, h_px), (255, 255, 255))
+            face_pil = ImageOps.contain(face_pil, (panel_w, h_px), method=Image.Resampling.LANCZOS)
+            canvas.paste(face_pil, ((panel_w - face_pil.width) // 2, (h_px - face_pil.height) // 2))
+            full = Image.fromarray(sheet[0].detach().cpu().clamp(0, 1).mul(255).round().byte().numpy())
+            seg = Path(folder_paths.models_dir) / "ultralytics/segm/person_yolov8m-seg.pt"
+            detector = YOLO(str(seg)) if seg.is_file() else None
+            for index in (1, 2):
+                x0 = index * panel_w
+                x1 = (index + 1) * panel_w if index < 2 else w_px
+                panel = full.crop((x0, 0, x1, h_px))
+                slot = Image.new("RGB", (panel_w, h_px), (255, 255, 255))
+                if detector is not None:
+                    result = detector.predict(panel, device="cpu", verbose=False, retina_masks=True, classes=[0])[0]
+                    if result.masks is not None and len(result.boxes):
+                        # Keep the largest person; drop leftover strips from neighboring panels.
+                        areas = [(m > 0.5).sum() for m in result.masks.data.cpu().numpy()]
+                        best = int(max(range(len(areas)), key=lambda i: areas[i]))
+                        mask = Image.fromarray((result.masks.data[best].cpu().numpy() > 0.5).astype(np.uint8) * 255)
+                        if mask.size != panel.size:
+                            mask = mask.resize(panel.size, Image.Resampling.NEAREST)
+                        slot.paste(panel, (0, 0), mask)
+                    else:
+                        slot.paste(ImageOps.contain(panel, (panel_w, h_px)), (0, 0))
+                else:
+                    slot.paste(panel, (0, 0))
+                canvas.paste(slot, (index * panel_w, 0))
+            pixels = torch.from_numpy(np.array(canvas, dtype=np.float32) / 255.0).unsqueeze(0).to(
+                device=sheet.device, dtype=sheet.dtype)
+            return nodes.VAEEncode().encode(vae, pixels)
+
+        # Text-only sheet: one latent draw of the full layout, then optional quality refine.
+        empty = nodes.EmptyLatentImage().generate(w, h, 1)[0]
+        sheet = KreaSheetKSampler.whiten_studio(render(model, positive, negative, empty, seed, 1.0))
+        return nodes.VAEEncode().encode(vae, sheet)
 
 
 NODE_CLASS_MAPPINGS = {"KreaSheetDecode":KreaSheetDecode, "KreaSheetPrompt": KreaSheetPrompt, "KreaSheetTextEncode": KreaSheetTextEncode, "KreaCompositionPreset": KreaCompositionPreset, "KreaSheetKSampler": KreaSheetKSampler}
