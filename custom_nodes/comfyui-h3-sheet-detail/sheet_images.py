@@ -243,10 +243,10 @@ class BodyPlans:
             references.paste(clothing,(512+(512-clothing.width)//2,(768-clothing.height)//2))
             return {"refs":[tensor(three_view_layout()),tensor(references)],"prompt":prompt,"dims":(1536,768),
                     "layout_reference":True,"edit_strength":0.90},None
-        # Open-eye face as primary identity (A); clothing photo as wardrobe (B).
-        # No edit_strength → empty latent, so looking-down source pixels are not the noise start.
+        # Clothing as A (wardrobe), open-eye face as B (identity). No edit_strength → empty latent
+        # so looking-down source pixels are not the noise start, while outfit stays anchored.
         face_board=tensor(ImageOps.pad(face,(512,768),method=Image.Resampling.LANCZOS,color=(255,255,255)))
-        refs=[face_board,person]
+        refs=[person,face_board]
         plans=[]
         for direction, face_bits in (
             ("facing straight forward in a natural standing portrait from crown to soles",
@@ -259,9 +259,9 @@ class BodyPlans:
         ):
             prompt=(f"Create one new pure-white studio photograph of this person standing naturally, {direction}. "
                     + STANDING_POSE + face_bits + SHEET_BACKDROP +
-                    "Match facial identity and hair to reference one. Match exact wardrobe, build and colors to "
-                    "reference two — shirt openness, skirt or trousers, shoes. Do not copy a seated pose, "
-                    "downward chin or closed eyes from either reference. "
+                    "Match exact wardrobe, build and colors to reference one — one skirt OR trousers, never both, "
+                    "including shirt openness and shoes. Match facial identity and open-eyed hair to reference two. "
+                    "Do not copy a seated pose, downward chin or closed eyes from either reference. "
                     "Center the torso on the vertical midline of this single panel. Leave equal clear space "
                     "beside each arm. Pull the camera back to show the entire crown and both shoes. Leave clearly "
                     "visible empty studio wall above the hair and floor below the feet.")
