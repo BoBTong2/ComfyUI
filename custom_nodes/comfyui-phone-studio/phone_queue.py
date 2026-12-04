@@ -84,8 +84,15 @@ def results_db():
             outputs_count INTEGER,
             preview_json TEXT,
             outputs_json TEXT,
-            error_json TEXT)"""
+            error_json TEXT,
+            workflow_prompt_json TEXT,
+            output_text_json TEXT)"""
     )
+    columns = {row[1] for row in db.execute("PRAGMA table_info(results)")}
+    if "workflow_prompt_json" not in columns:
+        db.execute("ALTER TABLE results ADD COLUMN workflow_prompt_json TEXT")
+    if "output_text_json" not in columns:
+        db.execute("ALTER TABLE results ADD COLUMN output_text_json TEXT")
     db.execute("CREATE INDEX IF NOT EXISTS results_ended ON results(ended DESC, id DESC)")
     return db
 
@@ -126,6 +133,22 @@ def _compact_outputs(outputs):
     return items
 
 
+def _compact_text_outputs(outputs):
+    payload = {}
+    if not isinstance(outputs, dict):
+        return payload
+    for node_id, node_outputs in outputs.items():
+        if not isinstance(node_outputs, dict):
+            continue
+        lines = node_outputs.get("text")
+        if not isinstance(lines, list):
+            continue
+        text_lines = [line for line in lines if isinstance(line, str) and line.strip()]
+        if text_lines:
+            payload[str(node_id)] = {"text": text_lines}
+    return payload
+
+
 def _job_row_from_history(prompt_id, history_item):
     job = normalize_history_item(prompt_id, history_item, include_outputs=False)
     status = job.get("status")
@@ -152,6 +175,8 @@ def _job_row_from_history(prompt_id, history_item):
         "preview_json": json.dumps(preview, ensure_ascii=False) if preview else None,
         "outputs_json": json.dumps(_compact_outputs(outputs), ensure_ascii=False),
         "error_json": json.dumps(error, ensure_ascii=False) if error else None,
+        "workflow_prompt_json": json.dumps(graph, ensure_ascii=False) if graph else None,
+        "output_text_json": json.dumps(_compact_text_outputs(outputs), ensure_ascii=False),
     }
 
 
@@ -161,8 +186,8 @@ def upsert_result(row):
     with closing(results_db()) as db, db:
         db.execute(
             """INSERT INTO results
-               (id, status, title, brief, create_time, ended, outputs_count, preview_json, outputs_json, error_json)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               (id, status, title, brief, create_time, ended, outputs_count, preview_json, outputs_json, error_json, workflow_prompt_json, output_text_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(id) DO UPDATE SET
                  status=excluded.status,
                  title=excluded.title,
@@ -172,11 +197,14 @@ def upsert_result(row):
                  outputs_count=excluded.outputs_count,
                  preview_json=excluded.preview_json,
                  outputs_json=excluded.outputs_json,
-                 error_json=excluded.error_json""",
+                 error_json=excluded.error_json,
+                 workflow_prompt_json=excluded.workflow_prompt_json,
+                 output_text_json=excluded.output_text_json""",
             (
                 row["id"], row["status"], row.get("title"), row.get("brief"),
                 row.get("create_time"), row["ended"], row.get("outputs_count") or 0,
                 row.get("preview_json"), row.get("outputs_json"), row.get("error_json"),
+                row.get("workflow_prompt_json"), row.get("output_text_json"),
             ),
         )
         cutoff = int(time.time() * 1000) - RETENTION_DAYS * DAY_MS
@@ -207,6 +235,8 @@ def save_failure(item, messages):
         "preview_json": None,
         "outputs_json": "[]",
         "error_json": json.dumps(error, ensure_ascii=False) if error else None,
+        "workflow_prompt_json": None,
+        "output_text_json": "{}",
     })
 
 
@@ -261,9 +291,13 @@ def sync_history_into_results(queue):
     if not history:
         return
     with closing(results_db()) as db:
-        known = {row[0] for row in db.execute("SELECT id FROM results")}
+        known = {
+            row[0]: bool(row[1])
+            for row in db.execute("SELECT id, workflow_prompt_json FROM results")
+        }
     for prompt_id, history_item in history.items():
-        if prompt_id in known:
+        # Backfill legacy rows that predate workflow/settings persistence.
+        if prompt_id in known and known[prompt_id]:
             continue
         try:
             row = _job_row_from_history(prompt_id, history_item)
@@ -297,6 +331,8 @@ def row_to_job(row):
         "preview_output": preview,
         "archived_outputs": outputs,
         "execution_error": error,
+        "workflow_prompt": _decode_json(row["workflow_prompt_json"], None),
+        "output_text": _decode_json(row["output_text_json"], {}),
         "persisted": True,
     }
 

@@ -3028,10 +3028,20 @@ async function fillCompletedJob(contents,job){
   }catch(e){
     const items=archivedJobMedia(job);
     if(!contents.isConnected)return;
-    if(items.length){
+    let settings=null;
+    let english='';
+    if(job.persisted&&job.workflow_prompt){
+      try{
+        const synthetic={workflow:{prompt:job.workflow_prompt},outputs:job.output_text||{}};
+        settings=jobSettings(synthetic);
+        english=Array.isArray((job.output_text||{})['65']?.text)?(job.output_text['65'].text.join('\n')):'';
+      }catch{/* keep media fallback */}
+    }
+    if(items.length||settings?.prompts?.length){
       contents.replaceChildren();
       for(const item of items)resultItem(contents,item,job.id);
-      contents.append(el('p','PC 작업 기록이 사라져 보관된 미리보기를 표시합니다.','hint'));
+      resultDetails(contents,settings,english);
+      contents.append(el('p','PC 작업 기록이 사라져 보관된 결과/설정 스냅샷을 표시합니다.','hint'));
       return;
     }
     contents.textContent=e.message+' · 저장된 사진이나 영상에서도 파일을 확인할 수 있습니다.';
