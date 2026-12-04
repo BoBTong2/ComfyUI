@@ -18,10 +18,23 @@ ALLOWED_DAYS = {3, 7, 30}
 RETENTION_DAYS = 31
 
 
+def _sheet_qwen(graph):
+    # Dedicated sheet tab still rides the shared image graph (Rebalance nodes remain),
+    # so title must follow KreaSheetKSampler.sheet_engine — not ConditioningKrea2Rebalance.
+    for node in graph.values():
+        if node.get("class_type") != "KreaSheetKSampler":
+            continue
+        if str((node.get("inputs") or {}).get("sheet_engine") or "") == "Qwen 2.1":
+            return True
+    return False
+
+
 def describe(item):
     _, job_id, graph, extra, outputs = item[:5]
     types = {node.get("class_type") for node in graph.values()}
-    if "ConcatenateVideo" in types and ("MiniMaxH3ImageToVideo" in types or "H3ContinuationConditioning" in types):
+    if str(extra.get("phone_studio_notice_mode") or "") == "sheet" or _sheet_qwen(graph):
+        title = "캐릭터 시트 생성"
+    elif "ConcatenateVideo" in types and ("MiniMaxH3ImageToVideo" in types or "H3ContinuationConditioning" in types):
         title = "H3 영상 이어가기"
     elif "H3DirectPOVConditioning" in types:
         title = "H3 영상 생성"

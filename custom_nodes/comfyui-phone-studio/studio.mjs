@@ -2462,6 +2462,7 @@ async function runStudioQueuedJob(item){
     const extra={phone_studio_brief:String(brief||'').trim().slice(0,100),
       // Sheet jobs need KreaSheetTextEncode+layout; prompt-reuse rewrites node 4 to plain CLIPTextEncode.
       ...(k==='image'&&d.preset!==presets[0]?{phone_studio_prompt_reuse:true}:{}),
+      ...((item.noticeMode==='sheet'||(k==='image'&&d.preset===presets[0]))?{phone_studio_notice_mode:'sheet'}:{}),
       ...(k==='edit'?{phone_studio_edit_engine:eng,phone_studio_edit_english:(d.english||'').slice(0,200)}:{})};
     const result=await api('/prompt',{method:'POST',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(60000),
       body:JSON.stringify({prompt:graph,client_id:uuid(),extra_data:extra,partial_execution_targets:targets})});
@@ -2892,7 +2893,8 @@ function jobsScrollHost(){return desktopLayout.matches?$('#desktop-jobs'):$('#pa
 function recentJobTitle(job){
   const own=jobs.find(j=>j.id===job.id);
   if(own?.detailSource)return '디테일 +12스텝';
-  if(own)return modes[own.k][1];
+  if(own?.title)return own.title;
+  if(own)return studioJobTitle(jobNoticeMode(own),own);
   if(job.title)return job.title;
   if(job.status==='failed')return '실패한 작업';
   return mediaResult(job.preview_output)?.label||'작업 결과';
@@ -3222,6 +3224,11 @@ async function cancelJob(j,active=false){
   }catch(e){feedback=e.message}
   finally{await queueRequest;await refreshQueue();cancelling.delete(j.id);renderQueue();if($('#queue-notice'))$('#queue-notice').textContent=feedback}
 }
+function queueJobTitle(j){
+  // Prefer the local studio title — /mobile/queue used to mislabel Qwen sheets as Krea 2.
+  const own=jobs.find(row=>row.id===j.id);
+  return own?.title||j.title||studioJobTitle(jobNoticeMode(own||j),own?.d||j.d);
+}
 function renderQueue(){
   const header=$('#jobs'),running=$('#queue-running'),q=liveQueue;
   const prepPending=prepQueue.map(item=>{
@@ -3255,7 +3262,7 @@ function renderQueue(){
     if(retryRows.length)stopped.append(el('h3','취소한 작업'));
     for(const j of retryRows){
       const box=el('div',undefined,'queue-current'),again=button(j.waiting?(j.phase==='sending'?'재개 접수 중…':'중지 처리 중…'):'작업 다시 재개',()=>resumeJob(j.id));
-      again.disabled=j.waiting;box.append(el('strong',j.title),el('small',jobCaption(j)),again);stopped.append(box);
+      again.disabled=j.waiting;box.append(el('strong',queueJobTitle(j)),el('small',jobCaption(j)),again);stopped.append(box);
     }
   }
   const runKey=JSON.stringify([live.running,prepRunning,stopKey,...cancelling]);
@@ -3269,7 +3276,8 @@ function renderQueue(){
       box.append(cancel);running.append(box);
     }
     for(const j of live.running){
-      const box=el('div',undefined,'queue-current');box.append(el('strong',j.title),el('small',jobCaption(j)));
+      const title=queueJobTitle(j);
+      const box=el('div',undefined,'queue-current');box.append(el('strong',title),el('small',jobCaption(j)));
       appendStageProgress(box,j.stages);
       const stopping=cancelling.has(j.id)||retryRows.some(row=>row.id===j.id);
       const cancel=button(stopping?'중지 요청 중…':'진행 중 작업 취소',()=>cancelJob(j,true));
@@ -3282,13 +3290,14 @@ function renderQueue(){
   list.dataset.snapshot=key;list.replaceChildren();$('#queue-title').textContent='대기 순서 · '+merged.length+'건';
   if(!merged.length){list.append(el('li','대기 중인 작업이 없습니다.','hint'));return}
   merged.forEach((j,i)=>{
+    const title=queueJobTitle(j);
     const li=el('li',undefined,'queue-row'),info=el('div');
     const cancel=j.prep
       ?button('취소',()=>{cancelPrepJob(j.id);renderQueue()})
       :button(cancelling.has(j.id)?'취소 중…':'취소',()=>cancelJob(j));
     if(!j.prep){cancel.disabled=cancelling.has(j.id)||retryUnavailable}
-    cancel.setAttribute('aria-label',(i+1)+'번째 '+j.title+' 취소');
-    info.append(el('strong',j.title+(j.prep?' · 준비':'')),el('small',jobCaption(j)));
+    cancel.setAttribute('aria-label',(i+1)+'번째 '+title+' 취소');
+    info.append(el('strong',title+(j.prep?' · 준비':'')),el('small',jobCaption(j)));
     li.append(el('b',String(i+1),'queue-position'),info,cancel);list.append(li);
   });
 }
