@@ -372,10 +372,51 @@ class KreaSheetKSampler:
         return nodes.VAEDecode().decode(vae, samples)[0][..., :3]
 
     @staticmethod
-    def sheet(model, clip, vae, positive, negative, latent_image, seed, quality, reference=None):
-        from character_sheet_framing import FRONT_FACING, SHEET_BACKDROP, STANDING_POSE
-        import nodes
+    def _panel_to_pil(pixels):
         from PIL import Image
+        import numpy as np
+        rgb = pixels[0].detach().cpu().clamp(0, 1).mul(255).round().byte().numpy()
+        return Image.fromarray(rgb)
+
+    @staticmethod
+    def _paste_person(slot, panel):
+        """Paste the largest person onto a white slot; fall back to contain."""
+        import numpy as np
+        from pathlib import Path
+        import folder_paths
+        from PIL import Image, ImageOps
+        from ultralytics import YOLO
+
+        seg = Path(folder_paths.models_dir) / "ultralytics/segm/person_yolov8m-seg.pt"
+        if not seg.is_file():
+            fitted = ImageOps.contain(panel, slot.size, method=Image.Resampling.LANCZOS)
+            slot.paste(fitted, ((slot.width - fitted.width) // 2, (slot.height - fitted.height) // 2))
+            return slot
+        result = YOLO(str(seg)).predict(panel, device="cpu", verbose=False, retina_masks=True, classes=[0])[0]
+        if result.masks is None or not len(result.boxes):
+            fitted = ImageOps.contain(panel, slot.size, method=Image.Resampling.LANCZOS)
+            slot.paste(fitted, ((slot.width - fitted.width) // 2, (slot.height - fitted.height) // 2))
+            return slot
+        areas = [(m > 0.5).sum() for m in result.masks.data.cpu().numpy()]
+        best = int(max(range(len(areas)), key=lambda i: areas[i]))
+        mask = Image.fromarray((result.masks.data[best].cpu().numpy() > 0.5).astype(np.uint8) * 255)
+        if mask.size != panel.size:
+            mask = mask.resize(panel.size, Image.Resampling.NEAREST)
+        if panel.size != slot.size:
+            panel = ImageOps.contain(panel, slot.size, method=Image.Resampling.LANCZOS)
+            mask = ImageOps.contain(mask, slot.size, method=Image.Resampling.NEAREST)
+            ox = (slot.width - panel.width) // 2
+            oy = (slot.height - panel.height) // 2
+            slot.paste(panel, (ox, oy), mask)
+        else:
+            slot.paste(panel, (0, 0), mask)
+        return slot
+
+    @staticmethod
+    def sheet(model, clip, vae, positive, negative, latent_image, seed, quality, reference=None):
+        from character_sheet_framing import NEUTRAL_EXPRESSION, match_body_views
+        import nodes
+        from PIL import Image, ImageOps
 
         samples = latent_image["samples"]
         if samples.shape[0] > 1:
@@ -387,6 +428,9 @@ class KreaSheetKSampler:
         detail = quality == "20+12스텝"
         sheet_dims = (max(64, (w // 16) * 16), max(64, (h // 16) * 16))
         head_side = max(64, min(sheet_dims) // 16 * 16)
+        panel_w = max(64, (sheet_dims[0] // 3) // 16 * 16)
+        panel_h = max(64, sheet_dims[1] // 16 * 16)
+        body_dims = (max(512, panel_w), max(768, panel_h))
 
         def render(view_model, pos, neg, latent, view_seed, denoise=1.0):
             sampler = nodes.KSampler()
@@ -409,90 +453,46 @@ class KreaSheetKSampler:
 
         identity = reference[..., :3] if reference is not None else None
         if identity is not None:
-            # 1) Open-eye identity portrait from empty latent so closed source eyes are not locked.
-            # 2) One full-sheet edit using that portrait + clothing board (single SaveImage canvas).
+            import numpy as np
+            import torch
+            # Separate panels: open-eye portrait + front body + back body, then one SaveImage sheet.
+            # One-shot three-panel edit kept inventing mask-like faces and stiff mannequin poses.
             portrait_plan = nodes.NODE_CLASS_MAPPINGS["H3SheetPortraitPlan"]()
             head, subject = portrait_plan.prepare(
                 identity, 0,
-                portrait_plan.PROMPT +
+                portrait_plan.PROMPT + " " + NEUTRAL_EXPRESSION +
                 " Keep the exact face shape, age, skin, nose, lips, earrings and hair length/parting. "
                 "Do not put the hair in a ponytail unless the reference already shows one. "
                 "Both eyes must be open and looking into the lens.")
             face_crop = head["refs"][0]
             open_portrait = KreaSheetKSampler.whiten_studio(
                 KreaSheetKSampler.open_eye_portrait(face_crop, head_side, seed))
-            face_pil = Image.fromarray(
-                open_portrait[0].detach().cpu().clamp(0, 1).mul(255).round().byte().numpy())
+            face_pil = KreaSheetKSampler._panel_to_pil(open_portrait)
             _closed_face, body = subject
-            body_pil = body if isinstance(body, Image.Image) else Image.fromarray(
-                identity[0].detach().cpu().clamp(0, 1).mul(255).round().byte().numpy())
-            body_plan, _ = nodes.NODE_CLASS_MAPPINGS["H3SheetBodyPlans"]().prepare(
-                (face_pil, body_pil.convert("RGB")), SINGLE)
-            body_plan["dims"] = sheet_dims
-            body_plan["prompt"] = (
-                "Turn the three placeholders in the first reference into three studio photographs of the one person "
-                "in the second reference, as one finished character sheet. "
-                "Left: large front-facing head-and-shoulders portrait with both eyes open looking at the camera. "
-                "Middle: natural full-length frontal standing portrait, crown to soles, clear contrapposto weight "
-                "shift (one hip slightly higher), soft free knee, relaxed arms with space from the torso — not "
-                "military attention and not feet glued together. Photograph the middle face as part of this same "
-                "full-body exposure: continuous skin tone and soft light from forehead through jaw into the neck "
-                "and collarbones. Both eyes open looking into the lens. Do NOT composite, cut out, or paste the "
-                "left headshot onto the body. "
-                "Right: full-length view from directly behind — nape, back of outfit and heels, face hidden, head "
-                "facing straight away (not a profile turn), same loose hair as the front (no new ponytail). "
-                + STANDING_POSE + FRONT_FACING + SHEET_BACKDROP +
-                "Left headshot on the second reference is identity only for the LEFT panel. Middle and right must "
-                "be drawn as real full-body studio photos of that same person wearing the exact wardrobe from the "
-                "clothing photo (shirt openness, skirt or trousers, shoes) — do not drop or invent garments. "
-                "Keep the same hair length and parting. "
-                "Align both standing views at the same scale. No other subjects, lettering, borders or props."
-            )
-            # Restage pose/backdrop while keeping wardrobe; face stays body-native (eyes opened lightly after).
-            body_plan["edit_strength"] = 0.90
-            sheet = KreaSheetKSampler.whiten_studio(edit(body_plan, 1))
-            # Rebuild a clean three-panel canvas: Qwen open-eye portrait | front | back.
-            import numpy as np
-            import torch
-            from pathlib import Path
-            import folder_paths
-            from PIL import ImageOps
-            from ultralytics import YOLO
-            left_w = sheet.shape[2] // 3
-            mid_w = 2 * left_w
-            # No face paste / no second-model head swap — those read as a glued-on mask.
-            # Only a light same-panel face→neck Lab soften after Krea draws one continuous body photo.
-            sheet = KreaSheetKSampler.soften_body_face_join(sheet, left_w, mid_w)
-            h_px, w_px = int(sheet.shape[1]), int(sheet.shape[2])
-            panel_w = w_px // 3
+            body_pil = body if isinstance(body, Image.Image) else KreaSheetKSampler._panel_to_pil(identity)
+            front_plan, back_plan = nodes.NODE_CLASS_MAPPINGS["H3SheetBodyPlans"]().prepare(
+                (face_pil, body_pil.convert("RGB")), "세 시점 따로 생성")
+            for plan in (front_plan, back_plan):
+                plan["dims"] = body_dims
+                plan["edit_strength"] = 0.92
+            front = KreaSheetKSampler.whiten_studio(edit(front_plan, 1))
+            front = KreaSheetKSampler.soften_body_face_join(front, 0, front.shape[2])
+            back = KreaSheetKSampler.whiten_studio(edit(back_plan, 2))
+            front_pil = KreaSheetKSampler._panel_to_pil(front)
+            back_pil = KreaSheetKSampler._panel_to_pil(back)
+            front_pil, back_pil = match_body_views(front_pil, back_pil, hide_front_face=False)
+            w_px = panel_w * 3
+            h_px = panel_h
             canvas = Image.new("RGB", (w_px, h_px), (255, 255, 255))
-            face_pil = ImageOps.contain(face_pil, (panel_w, h_px), method=Image.Resampling.LANCZOS)
-            canvas.paste(face_pil, ((panel_w - face_pil.width) // 2, (h_px - face_pil.height) // 2))
-            full = Image.fromarray(sheet[0].detach().cpu().clamp(0, 1).mul(255).round().byte().numpy())
-            seg = Path(folder_paths.models_dir) / "ultralytics/segm/person_yolov8m-seg.pt"
-            detector = YOLO(str(seg)) if seg.is_file() else None
-            for index in (1, 2):
-                x0 = index * panel_w
-                x1 = (index + 1) * panel_w if index < 2 else w_px
-                panel = full.crop((x0, 0, x1, h_px))
+            face_slot = ImageOps.contain(face_pil, (panel_w, h_px), method=Image.Resampling.LANCZOS)
+            canvas.paste(face_slot, ((panel_w - face_slot.width) // 2, (h_px - face_slot.height) // 2))
+            for index, panel in ((1, front_pil), (2, back_pil)):
                 slot = Image.new("RGB", (panel_w, h_px), (255, 255, 255))
-                if detector is not None:
-                    result = detector.predict(panel, device="cpu", verbose=False, retina_masks=True, classes=[0])[0]
-                    if result.masks is not None and len(result.boxes):
-                        # Keep the largest person; drop leftover strips from neighboring panels.
-                        areas = [(m > 0.5).sum() for m in result.masks.data.cpu().numpy()]
-                        best = int(max(range(len(areas)), key=lambda i: areas[i]))
-                        mask = Image.fromarray((result.masks.data[best].cpu().numpy() > 0.5).astype(np.uint8) * 255)
-                        if mask.size != panel.size:
-                            mask = mask.resize(panel.size, Image.Resampling.NEAREST)
-                        slot.paste(panel, (0, 0), mask)
-                    else:
-                        slot.paste(ImageOps.contain(panel, (panel_w, h_px)), (0, 0))
-                else:
-                    slot.paste(panel, (0, 0))
+                KreaSheetKSampler._paste_person(slot, panel)
                 canvas.paste(slot, (index * panel_w, 0))
-            pixels = torch.from_numpy(np.array(canvas, dtype=np.float32) / 255.0).unsqueeze(0).to(
-                device=sheet.device, dtype=sheet.dtype)
+            pixels = torch.from_numpy(np.array(canvas, dtype=np.float32) / 255.0).unsqueeze(0)
+            if front.device.type != "cpu":
+                pixels = pixels.to(device=front.device, dtype=front.dtype)
             return nodes.VAEEncode().encode(vae, pixels)
 
         # Text-only sheet: one latent draw of the full layout, then optional quality refine.

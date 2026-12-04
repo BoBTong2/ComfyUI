@@ -5,7 +5,7 @@ import numpy as np
 import torch
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
 import folder_paths
-from character_sheet_framing import FRONT_FACING, SHEET_BACKDROP, STANDING_POSE
+from character_sheet_framing import FRONT_FACING, NEUTRAL_EXPRESSION, SHEET_BACKDROP, STANDING_POSE
 from .panel_layout import center_body
 
 SINGLE = "한 장으로 생성"
@@ -153,7 +153,8 @@ def clothing_mask(rgb,cx,cy,side):
 class PortraitPlan:
     PROMPT = ("Create a new photorealistic studio identity portrait of the exact person in the reference. "
               "Straight-on eye-level headshot, both eyes fully open with visible irises and pupils looking "
-              "straight into the lens, relaxed mouth, even soft light and a pure white seamless background. "
+              "straight into the lens, even soft light and a pure white seamless background. "
+              + NEUTRAL_EXPRESSION +
               "Include the whole head, hairline, chin and a little of the shirt collar. "
               "Preserve facial proportions, eye shape and spacing, nose, lips, complexion, hairstyle and age. "
               "Do not copy closed eyes, downward gaze or a tilted head from the source photo. "
@@ -244,15 +245,21 @@ class BodyPlans:
                     "layout_reference":True,"edit_strength":0.90},None
         refs=[person,tensor(face)]
         plans=[]
-        for direction in ("facing straight forward in a natural standing portrait from crown to soles at the same scale as the rear photograph",
-                          "facing directly away, showing only the back of the head and outfit, with the face completely hidden"):
+        for direction, face_bits in (
+            ("facing straight forward in a natural standing portrait from crown to soles",
+             FRONT_FACING + NEUTRAL_EXPRESSION +
+             "Draw the face as part of this same full-body photograph — continuous skin and light from jaw into neck. "),
+            ("facing directly away, showing only the back of the head and outfit, with the face completely hidden",
+             "Keep the same loose hair length and parting as the front view — no new ponytail. "),
+        ):
             prompt=(f"Change the pose and camera angle. Have this person stand naturally on both feet, {direction}. "
-                    + STANDING_POSE + (FRONT_FACING if "forward" in direction else "") + SHEET_BACKDROP +
+                    + STANDING_POSE + face_bits + SHEET_BACKDROP +
                     "Re-create the same person and exactly the same outfit in a pure white studio. "
+                    "Use reference two for face/hair identity and reference one for wardrobe and build. "
                     "Center the torso on the vertical midline of this single panel. Leave equal clear space "
                     "beside each arm. Pull the camera back to show the entire crown and both shoes. Leave clearly "
                     "visible empty studio wall above the hair and floor below the feet.")
-            plans.append({"refs":refs,"prompt":prompt,"dims":(512,768),"restage_person":True})
+            plans.append({"refs":refs,"prompt":prompt,"dims":(512,768),"restage_person":True,"edit_strength":0.92})
         return tuple(plans)
 
 

@@ -26,6 +26,10 @@ FRONT_FACING = (
     "Do not copy closed eyes, downward gaze, head tilt, seated pose or slumped posture from the identity reference. "
 )
 
+NEUTRAL_EXPRESSION = (
+    "Neutral calm resting expression with a relaxed mouth — not a wide smile, grimace, pout or dramatic fashion face. "
+)
+
 SHEET_BACKDROP = (
     "Pure white seamless studio backdrop and floor (#FFFFFF), even soft light, no grey sweep, no props, no lettering. "
 )
