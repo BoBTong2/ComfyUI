@@ -292,6 +292,83 @@ class KreaSheetKSampler:
         return Image.fromarray(rgb)
 
     @staticmethod
+    def _yunet_face(rgb, score=0.55):
+        """Return (x, y, w, h, landmarks5x2) in image pixels, or None."""
+        from pathlib import Path
+        import cv2
+        import numpy as np
+        import folder_paths
+        h, w = rgb.shape[:2]
+        scale = min(2.0, 1024 / max(h, w))
+        bgr = cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), None, fx=scale, fy=scale)
+        model = Path(folder_paths.models_dir) / "detection/face_detection_yunet_2023mar.onnx"
+        if not model.is_file():
+            return None
+        detector = cv2.FaceDetectorYN.create(str(model), "", bgr.shape[:2][::-1], score)
+        rows = detector.detect(bgr)[1]
+        if rows is None or len(rows) == 0:
+            return None
+        row = min(rows, key=lambda r: abs((r[0] + r[2] / 2) - bgr.shape[1] / 2))
+        box = [float(v) / scale for v in row[:4]]
+        lm = np.asarray(row[4:14], dtype=np.float32).reshape(5, 2) / scale
+        return int(round(box[0])), int(round(box[1])), int(round(box[2])), int(round(box[3])), lm
+
+    @staticmethod
+    def lift_open_face(body_pil, open_portrait_pil):
+        """Soft-blend the open-eye portrait onto the front body panel (inter-eye aligned)."""
+        import cv2
+        import numpy as np
+        from PIL import Image
+
+        panel = np.array(body_pil.convert("RGB"))
+        portrait = np.array(open_portrait_pil.convert("RGB"))
+        h, w = panel.shape[:2]
+        dest = KreaSheetKSampler._yunet_face(panel)
+        src = KreaSheetKSampler._yunet_face(portrait)
+        if dest is None or src is None:
+            return body_pil
+        dx, dy, dw, dh, dlm = dest
+        sx, sy, sw, sh, slm = src
+        src_eye = float(np.linalg.norm(slm[0] - slm[1]))
+        dst_eye = float(np.linalg.norm(dlm[0] - dlm[1]))
+        if src_eye < 1 or dst_eye < 1:
+            return body_pil
+        scale = dst_eye / src_eye
+        pad = int(round(0.35 * max(sw, sh)))
+        y0s, y1s = max(0, sy - pad), min(portrait.shape[0], sy + sh + int(round(0.45 * pad)))
+        x0s, x1s = max(0, sx - pad), min(portrait.shape[1], sx + sw + pad)
+        crop = portrait[y0s:y1s, x0s:x1s]
+        if crop.size == 0:
+            return body_pil
+        new_w = max(8, int(round(crop.shape[1] * scale)))
+        new_h = max(8, int(round(crop.shape[0] * scale)))
+        fitted = cv2.resize(crop, (new_w, new_h), interpolation=cv2.INTER_LANCZOS4)
+        nose = slm[2]
+        local_nose = ((nose[0] - x0s) * scale, (nose[1] - y0s) * scale)
+        paste_x = int(round(dlm[2, 0] - local_nose[0]))
+        paste_y = int(round(dlm[2, 1] - local_nose[1]))
+        canvas = panel.copy()
+        x0p, y0p = max(0, paste_x), max(0, paste_y)
+        x1p, y1p = min(w, paste_x + new_w), min(h, paste_y + new_h)
+        if x1p - x0p < 8 or y1p - y0p < 8:
+            return body_pil
+        src_x0, src_y0 = x0p - paste_x, y0p - paste_y
+        patch = fitted[src_y0:src_y0 + (y1p - y0p), src_x0:src_x0 + (x1p - x0p)]
+        face_pad = int(round(0.22 * max(dw, dh)))
+        mask_full = np.zeros((h, w), np.float32)
+        cv2.ellipse(
+            mask_full,
+            (int(round(dx + dw / 2)), int(round(dy + dh / 2))),
+            (max(1, dw // 2 + face_pad // 2), max(1, dh // 2 + face_pad // 2)),
+            0, 0, 360, 1.0, -1)
+        mask_full = cv2.GaussianBlur(mask_full, (0, 0), sigmaX=max(1.2, dw * 0.06))
+        region = mask_full[y0p:y1p, x0p:x1p][..., None]
+        canvas[y0p:y1p, x0p:x1p] = np.clip(
+            patch.astype(np.float32) * region + canvas[y0p:y1p, x0p:x1p].astype(np.float32) * (1.0 - region),
+            0, 255).astype(np.uint8)
+        return Image.fromarray(canvas)
+
+    @staticmethod
     def sheet(model, clip, vae, positive, negative, latent_image, seed, quality, reference=None):
         from character_sheet_framing import NEUTRAL_EXPRESSION, match_body_views
         import nodes
@@ -351,14 +428,18 @@ class KreaSheetKSampler:
             body_pil = body if isinstance(body, Image.Image) else KreaSheetKSampler._panel_to_pil(identity)
             front_plan, back_plan = nodes.NODE_CLASS_MAPPINGS["H3SheetBodyPlans"]().prepare(
                 (face_pil, body_pil.convert("RGB")), "세 시점 따로 생성")
-            # Keep BodyPlans edit_strength so wardrobe latent starts from clothing ref A.
+            # Empty latent restage: pop any edit_strength so sleeping-ref pixels are not the start.
             for plan in (front_plan, back_plan):
                 plan["dims"] = body_dims
-            front = KreaSheetKSampler.whiten_studio(edit(front_plan, 1))
-            back = KreaSheetKSampler.whiten_studio(edit(back_plan, 2))
+                plan.pop("edit_strength", None)
+                plan.pop("start_image", None)
+            front = edit(front_plan, 1, denoise=1.0)
+            back = edit(back_plan, 2, denoise=1.0)
             front_pil = KreaSheetKSampler._panel_to_pil(front)
             back_pil = KreaSheetKSampler._panel_to_pil(back)
             front_pil, back_pil = match_body_views(front_pil, back_pil, hide_front_face=False)
+            # Soft open-eye lift on the front panel — sleeping refs keep locking a downcast chin.
+            front_pil = KreaSheetKSampler.lift_open_face(front_pil, face_pil)
             w_px = panel_w * 3
             h_px = panel_h
             canvas = Image.new("RGB", (w_px, h_px), (255, 255, 255))

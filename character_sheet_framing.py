@@ -11,19 +11,21 @@ import folder_paths
 
 
 STANDING_POSE = (
-    "For every body view use a natural standing studio portrait, regardless of the pose in the clothing reference. "
+    "For every body view use a natural upright standing studio portrait, regardless of the pose in the clothing reference. "
+    "Spine tall with the ribcage stacked over the hips — never lean, hunch, bow or fold forward from the waist. "
     "Contrapposto: shift most weight onto one leg so the hip on that side sits slightly higher and the free knee "
     "softens a little. Shoulders stay relaxed and nearly level. Arms hang loosely with a finger-width gap from the "
-    "torso; hands soft, not fists. Feet about hip-width with toes angled a few degrees outward — never glued "
-    "together, never planted wide like a mannequin or military attention, never a T-pose. "
-    "No crouch, half-sitting, slumped torso or leaning on furniture. "
+    "torso; hands soft at the sides, not fists and not resting on the thighs. Feet about hip-width with toes angled "
+    "a few degrees outward — never glued together, never planted wide like a mannequin or military attention, never "
+    "a T-pose. No crouch, half-sitting, slumped torso, looking-down chin or leaning on furniture. "
 )
 
 # Face + front full-body panels: override closed eyes / looking away / slumped pose from the identity photo.
 FRONT_FACING = (
-    "In the face close-up and the front full-body view the head is upright and square to the camera, chin level, "
-    "both eyes fully open with visible irises and pupils, looking straight into the lens. "
-    "Do not copy closed eyes, downward gaze, head tilt, seated pose or slumped posture from the identity reference. "
+    "In the face close-up and the front full-body view the head is upright and square to the camera, chin parallel "
+    "to the floor, both eyes fully open with visible irises and pupils, looking straight into the lens. "
+    "Do not copy closed eyes, downward gaze, upward glance from a tilted head, head tilt, seated pose, forward lean "
+    "or slumped posture from the identity or clothing reference. "
 )
 
 NEUTRAL_EXPRESSION = (
@@ -39,9 +41,11 @@ WARDROBE_IDENTITY = (
     "Lock identity and wardrobe to the references. From the clothing/body reference: copy every visible "
     "garment category, cut, hem length, fit, fabric, color, how open or closed the top is, footwear "
     "silhouette, and every worn accessory (earrings, watch, jewelry, bags) exactly — do not invent a "
-    "different lower garment or change hem length. From the face reference: match facial identity, open "
-    "eyes looking into the lens, hair length and parting. Restage only pose and camera onto a standing "
-    "studio portrait; keep wardrobe and identity locked. "
+    "different lower garment, add tights/hosiery that are not in the clothing reference, invent a phone "
+    "or handheld prop, or change hem length. From the face reference: match facial identity, open eyes "
+    "looking into the lens, hair length and parting. Restage only pose and camera onto an upright "
+    "standing studio portrait; keep wardrobe and identity locked while ignoring any looking-down, "
+    "asleep, or seated pose in the clothing photo. "
 )
 
 

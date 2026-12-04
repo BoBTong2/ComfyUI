@@ -245,31 +245,34 @@ class BodyPlans:
             references.paste(clothing,(512+(512-clothing.width)//2,(768-clothing.height)//2))
             return {"refs":[tensor(three_view_layout()),tensor(references)],"prompt":prompt,"dims":(1536,768),
                     "layout_reference":True,"edit_strength":0.90},None
-        # Clothing as A (wardrobe + latent start), open-eye face as B (identity).
-        # High edit_strength keeps garment category/hem/accessories; restage_person + prompt free the pose.
+        # Open-eye face as A (upright head/gaze). Clothing board as B (wardrobe). Empty latent —
+        # no edit_strength — so sleeping subway pixels are not the noise start. WARDROBE_IDENTITY
+        # + large clothing board keep skirt/heels/accessories without the 0.90 pose lock.
         wardrobe_board=Image.new("RGB",(512,768),(255,255,255))
         wardrobe_board.paste(clothing,((512-clothing.width)//2,(768-clothing.height)//2))
         face_board=tensor(ImageOps.pad(face,(512,768),method=Image.Resampling.LANCZOS,color=(255,255,255)))
-        refs=[tensor(wardrobe_board),face_board]
+        refs=[face_board,tensor(wardrobe_board)]
         plans=[]
         for direction, face_bits in (
-            ("facing straight forward in a natural standing portrait from crown to soles",
+            ("facing straight forward in a natural upright standing portrait from crown to soles",
              FRONT_FACING + NEUTRAL_EXPRESSION +
-             "Head upright and level with both eyes open into the lens. "
+             "Head upright, chin level, both eyes open into the lens — never looking down. "
+             "Torso upright over the hips with no forward lean. Empty hands at the sides — no phone. "
              "Draw the face as part of this same full-body photograph — continuous skin and light from jaw into neck. "),
             ("facing directly away with the back of the head square to the camera, face completely hidden",
-             "Nose points straight away from the lens; do not turn to profile. "
-             "Keep the same loose hair length and parting as the front view — no new ponytail. "),
+             "True rear view: nose points straight away from the lens; do not twist into a look-over-shoulder pose "
+             "or three-quarter profile. Keep the same loose hair length and parting as the front view — no new ponytail. "
+             "Spine upright with the same natural contrapposto as the front view. Empty hands — no phone. "),
         ):
-            prompt=(f"Create one new pure-white studio photograph of this person standing naturally, {direction}. "
+            prompt=(f"Create one new pure-white studio photograph of this person standing naturally upright, {direction}. "
                     + STANDING_POSE + face_bits + SHEET_BACKDROP + WARDROBE_IDENTITY +
-                    "Reference one is the clothing/body photograph; reference two is the open-eye face. "
-                    "Do not copy a seated pose, downward chin or closed eyes from either reference. "
+                    "Reference one is the open-eye face. Reference two is the clothing/body photograph. "
+                    "Restage pose and camera completely — do not copy a seated pose, downward chin, forward lean, "
+                    "hand-on-thigh, phone, look-over-shoulder twist, ponytail, or closed eyes from either reference. "
                     "Center the torso on the vertical midline of this single panel. Leave equal clear space "
                     "beside each arm. Pull the camera back to show the entire crown and both shoes. Leave clearly "
                     "visible empty studio wall above the hair and floor below the feet.")
-            plans.append({"refs":refs,"prompt":prompt,"dims":(512,768),"restage_person":True,
-                          "edit_strength":0.90})
+            plans.append({"refs":refs,"prompt":prompt,"dims":(512,768),"restage_person":True})
         return tuple(plans)
 
 
