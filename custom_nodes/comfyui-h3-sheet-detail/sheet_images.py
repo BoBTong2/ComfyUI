@@ -241,7 +241,7 @@ class BodyPlans:
             clothing=ImageOps.contain(body,(512,768),method=Image.Resampling.LANCZOS)
             references.paste(clothing,(512+(512-clothing.width)//2,(768-clothing.height)//2))
             return {"refs":[tensor(three_view_layout()),tensor(references)],"prompt":prompt,"dims":(1536,768),
-                    "layout_reference":True,"edit_strength":0.84},None
+                    "layout_reference":True,"edit_strength":0.90},None
         refs=[person,tensor(face)]
         plans=[]
         for direction in ("facing straight forward in a natural standing portrait from crown to soles at the same scale as the rear photograph",

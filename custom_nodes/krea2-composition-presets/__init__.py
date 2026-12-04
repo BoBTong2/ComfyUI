@@ -289,8 +289,8 @@ class KreaSheetKSampler:
         return cv2.cvtColor(np.clip(out, 0, 255).astype(np.uint8), cv2.COLOR_LAB2RGB)
 
     @staticmethod
-    def paste_open_face(sheet, open_portrait, x0, x1):
-        """Blend open-eye identity into the body face with skin-tone match + MIXED_CLONE lighting."""
+    def open_body_eyes(sheet, open_portrait, x0, x1):
+        """Open body-panel eyes only — keep the generated face/skin/lighting continuous with the body."""
         import cv2
         import numpy as np
         import torch
@@ -302,13 +302,12 @@ class KreaSheetKSampler:
         src = KreaSheetKSampler._yunet_face(portrait)
         if dest is None or src is None:
             return sheet
-        dx, dy, dw, dh, dlm = dest
-        sx, sy, sw, sh, slm = src
+        _, _, dw, dh, dlm = dest
+        _, _, _, _, slm = src
         src_eye = float(np.linalg.norm(slm[0] - slm[1]))
         dst_eye = float(np.linalg.norm(dlm[0] - dlm[1]))
         if src_eye < 1 or dst_eye < 1:
             return sheet
-        # Similarity warp keeps proportions; then color-match to the body face before cloning.
         matrix, _ = cv2.estimateAffinePartial2D(
             slm[:3].astype(np.float32), dlm[:3].astype(np.float32), method=cv2.LMEDS)
         if matrix is None:
@@ -320,40 +319,28 @@ class KreaSheetKSampler:
             ])
         warped = cv2.warpAffine(
             portrait, matrix, (w, h), flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_REFLECT_101)
-        # Inner identity oval + wider soft rim so jaw/neck keep body lighting (no hard mask edge).
-        cx = int(round(dx + dw / 2))
-        cy = int(round(dy + dh * 0.48))
-        rx = max(2, int(round(dw * 0.48)))
-        ry = max(2, int(round(dh * 0.55)))
-        src_oval = np.zeros((h, w), np.float32)
-        dst_skin = np.zeros((h, w), np.float32)
-        cv2.ellipse(src_oval, (cx, cy), (rx, ry), 0, 0, 360, 1.0, -1)
-        # Cheek/forehead ring on the body for Lab stats (avoid eyes/mouth).
-        cv2.ellipse(dst_skin, (cx, cy), (int(rx * 1.05), int(ry * 1.05)), 0, 0, 360, 1.0, -1)
-        eye_kill = np.zeros((h, w), np.uint8)
-        for ex, ey in (dlm[0], dlm[1], dlm[2], dlm[3], dlm[4]):
-            cv2.circle(eye_kill, (int(round(ex)), int(round(ey))), max(2, dw // 10), 1, -1)
-        dst_skin = np.clip(dst_skin - eye_kill.astype(np.float32), 0, 1)
-        matched = KreaSheetKSampler._match_lab_stats(warped, panel, src_oval, dst_skin)
-        clone_mask = np.zeros((h, w), np.uint8)
-        cv2.ellipse(clone_mask, (cx, cy), (rx, ry), 0, 0, 360, 255, -1)
-        # Shrink a couple of pixels so seamlessClone has a stable interior.
-        k = max(3, (min(rx, ry) // 8) | 1)
-        clone_mask = cv2.erode(clone_mask, np.ones((k, k), np.uint8), iterations=1)
-        if clone_mask.max() == 0:
-            return sheet
-        # MIXED_CLONE keeps destination shading/texture so it does not read as a pasted mask.
-        try:
-            blended = cv2.seamlessClone(matched, panel, clone_mask, (cx, cy), cv2.MIXED_CLONE)
-        except cv2.error:
-            # Fallback: soft Lab-matched alpha with body lighting still visible at the rim.
-            soft = cv2.GaussianBlur(src_oval, (0, 0), sigmaX=max(1.5, dw * 0.08))
-            soft = np.clip(soft * 0.72, 0, 0.72)[..., None]
-            blended = np.clip(
-                matched.astype(np.float32) * soft + panel.astype(np.float32) * (1.0 - soft), 0, 255
+        canvas = panel.copy()
+        # Only the two eye neighborhoods — never replace cheeks/jaw/forehead (avoids mask look).
+        radius = max(3, int(round(max(dw, dh) * 0.16)))
+        for eye in (dlm[0], dlm[1]):
+            ex, ey = int(round(eye[0])), int(round(eye[1]))
+            x0e, x1e = max(0, ex - radius), min(w, ex + radius)
+            y0e, y1e = max(0, ey - radius), min(h, ey + radius)
+            if x1e - x0e < 4 or y1e - y0e < 4:
+                continue
+            local = np.zeros((h, w), np.float32)
+            cv2.ellipse(local, (ex, ey), (radius, max(2, int(radius * 0.72))), 0, 0, 360, 1.0, -1)
+            # Match eyelid/sclera color loosely to nearby cheek skin on the body.
+            cheek = np.zeros((h, w), np.float32)
+            cv2.circle(cheek, (ex, min(h - 1, ey + radius)), max(2, radius // 2), 1.0, -1)
+            matched = KreaSheetKSampler._match_lab_stats(warped, panel, local, cheek)
+            soft = cv2.GaussianBlur(local, (0, 0), sigmaX=max(1.0, radius * 0.35))
+            soft = np.clip(soft, 0, 0.85)[..., None]
+            canvas = np.clip(
+                matched.astype(np.float32) * soft + canvas.astype(np.float32) * (1.0 - soft), 0, 255
             ).astype(np.uint8)
         out = sheet.clone()
-        out[0, :, x0:x1, :3] = torch.from_numpy(blended.astype(np.float32) / 255.0).to(
+        out[0, :, x0:x1, :3] = torch.from_numpy(canvas.astype(np.float32) / 255.0).to(
             device=sheet.device, dtype=sheet.dtype)
         return out
 
@@ -459,20 +446,20 @@ class KreaSheetKSampler:
                 "in the second reference, as one finished character sheet. "
                 "Left: large front-facing head-and-shoulders portrait with both eyes open looking at the camera. "
                 "Middle: natural full-length frontal standing portrait, crown to soles, clear contrapposto weight "
-                "shift, soft free knee, relaxed arms with a little space from the torso, eyes open looking at the "
-                "camera. The front-body face must look like the same living person as the left portrait — matching "
-                "features — but continuous with this body's skin tone, soft studio lighting and neck; do not look "
-                "like a separate face cutout or mask glued onto the head. "
+                "shift, soft free knee, relaxed arms with a little space from the torso. Render the middle face as "
+                "one continuous photograph with this body — same skin tone, soft studio light and neck shading as "
+                "the shoulders; both eyes open looking into the lens. Never paste a separate face or mask onto the head. "
                 "Right: full-length view from directly behind — nape, back of outfit and heels, face hidden, head "
                 "facing straight away (not a profile turn). "
                 + STANDING_POSE + FRONT_FACING + SHEET_BACKDROP +
-                "Use the open-eyed portrait on the left of the second reference for face and hair; use the clothing "
-                "photo on its right for wardrobe and build, including how open the shirt is. "
+                "Use the open-eyed portrait on the left of the second reference for face and hair identity; use the "
+                "clothing photo on its right for the exact wardrobe and build, including shirt openness, skirt or "
+                "trousers, and shoes — do not drop or invent garments. "
                 "Keep the same hair length and parting — no new ponytail. "
                 "Align both standing views at the same scale. No other subjects, lettering, borders or props."
             )
-            # Keep enough denoise to restage pose/backdrop while preserving portrait identity for the face paste.
-            body_plan["edit_strength"] = 0.84
+            # Restage pose/backdrop while keeping wardrobe; face stays body-native (eyes opened lightly after).
+            body_plan["edit_strength"] = 0.90
             sheet = KreaSheetKSampler.whiten_studio(edit(body_plan, 1))
             # Rebuild a clean three-panel canvas: Qwen open-eye portrait | front | back.
             import numpy as np
@@ -483,7 +470,8 @@ class KreaSheetKSampler:
             from ultralytics import YOLO
             left_w = sheet.shape[2] // 3
             mid_w = 2 * left_w
-            sheet = KreaSheetKSampler.paste_open_face(sheet, open_portrait, left_w, mid_w)
+            # Eyes only — full-face paste reads as a glued-on mask against body lighting.
+            sheet = KreaSheetKSampler.open_body_eyes(sheet, open_portrait, left_w, mid_w)
             h_px, w_px = int(sheet.shape[1]), int(sheet.shape[2])
             panel_w = w_px // 3
             canvas = Image.new("RGB", (w_px, h_px), (255, 255, 255))
