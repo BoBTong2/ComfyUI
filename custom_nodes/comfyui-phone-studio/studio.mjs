@@ -1,7 +1,7 @@
 const $=s=>document.querySelector(s);
 const el=(tag,text,cls)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n};
 const button=(label,fn)=>{const b=el('button',label);b.type='button';b.onclick=()=>Promise.resolve().then(fn).catch(error=>message(error.message));return b};
-const modes={image:['이미지','이미지 생성','KREA 2 TURBO','이미지 생성하기','▧'],image_h3:['이미지','이미지 생성','MINIMAX H3 IMAGE','이미지 생성하기','▧'],edit:['편집','이미지 편집','KREA 2 EDIT','편집하기','✎'],video:['영상','영상 생성','MINIMAX H3 · POV','영상 생성하기','▷'],extend:['이어가기','영상 이어가기','MINIMAX H3 · CONTINUE','이어 만들기','⇢'],tools:['기타 툴','Face Fix','PIXELAI · H3 FACE FIX','얼굴 고치기','⚙'],writer:['Writer','프롬프트 작성','H3 PROMPT WRITER','프롬프트 작성하기','✍']};
+const modes={image:['이미지','이미지 생성','KREA 2 TURBO','이미지 생성하기','▧'],image_h3:['이미지','이미지 생성','MINIMAX H3 IMAGE','이미지 생성하기','▧'],sheet:['캐릭터시트','캐릭터 시트','QWEN 2.1 · SHEET','시트 만들기','▦'],edit:['편집','이미지 편집','KREA 2 EDIT','편집하기','✎'],video:['영상','영상 생성','MINIMAX H3 · POV','영상 생성하기','▷'],extend:['이어가기','영상 이어가기','MINIMAX H3 · CONTINUE','이어 만들기','⇢'],tools:['기타 툴','Face Fix','PIXELAI · H3 FACE FIX','얼굴 고치기','⚙'],writer:['Writer','프롬프트 작성','H3 PROMPT WRITER','프롬프트 작성하기','✍']};
 const TOOLS={
   face_fix:{heading:'Face Fix',engine:'PIXELAI · H3 FACE FIX',run:'얼굴 고치기',title:'H3 Face Fix'},
   continuity:{heading:'Continuity Studio',engine:'H3 CONTINUITY · TIMELINE',run:'Continuity',title:'Continuity Studio'},
@@ -18,6 +18,7 @@ function applyToolsChrome(){
 const projectStorageKey='frame-phone-project';
 let activeProject=null, projectList=[];
 const isImageMode=k=>k==='image'||k==='image_h3';
+const isSheetMode=k=>k==='sheet';
 function applyProjectOutputPrefix(graph){
   if(!activeProject?.id)return;
   const base='FrameStudio/Projects/'+activeProject.id;
@@ -166,7 +167,7 @@ const DISCONNECT_NOTICE='PC 연결이 끊겼습니다. ComfyUI(8188)와 Tailscal
 function isMemoryFailure(text){
   return /cuda|out of memory|\boom\b|cudamalloc|할당.*(실패|불가)|memory\s*error/i.test(String(text||''));
 }
-const REF_MAX={image:10,image_h3:10,edit_krea2:2,edit_qwen:10,edit_h3:10,writer:10,tools:10};
+const REF_MAX={image:10,image_h3:10,sheet:10,edit_krea2:2,edit_qwen:10,edit_h3:10,writer:10,tools:10};
 const IMAGE_WRITER_PRESETS=[
   ['none','프리셋 없음'],
   ['scene','시트→장면'],
@@ -180,7 +181,7 @@ const IMAGE_WRITER_PRESET_NOTES={
   iphone_flash:'Write like an iPhone snapshot with on-camera flash on the subject, hard shadow behind, slight overexposure and handheld framing. Do not convert it into cinematic lighting.',
 };
 function refMaxFor(k=mode){
-  if(k==='image')return REF_MAX.image;
+  if(k==='image'||k==='sheet')return REF_MAX[k==='sheet'?'sheet':'image'];
   if(k==='image_h3')return REF_MAX.image_h3;
   if(k==='edit')return REF_MAX['edit_'+editEngine()]||1;
   if(k==='writer')return REF_MAX.writer;
@@ -226,9 +227,9 @@ function setImageRefCount(owner,next,{min=1,max=refMaxFor(owner)}={}){
   }
   d.refCount=String(next);save();draw();
 }
-function filledKreaRefs(d){
+function filledKreaRefs(d,max=REF_MAX.image){
   const files=[];
-  const count=imageRefCount(d,REF_MAX.image);
+  const count=imageRefCount(d,max);
   for(let i=1;i<=count;i++){
     const file=d[imageRefKey(i)];
     if(file)files.push(file);
@@ -296,9 +297,11 @@ const post=(p,b)=>api(p,{method:'POST',headers:{'Content-Type':'application/json
 const view=(name,type='input')=>{const parts=name.replaceAll('\\','/').split('/');const filename=parts.pop();return '/view?'+new URLSearchParams({filename,subfolder:parts.join('/'),type})};
 const presets=['캐릭터 시트 · 얼굴 / 전신 앞 / 전신 뒤','시트 참조 · 다른 장면/행동','1인칭 POV · 촬영자 눈높이','아이폰 핸드헬드 · 일상 사진','없음 · 원작 방식'];
 const presetShort=['캐릭터 시트','시트→장면','1인칭 POV','아이폰 핸드헬드','없음'];
-// H3 uses the same photo-preset list as Krea, including sheet generation (presets[0]).
-const h3PhotoPresets=presets;
-const h3PhotoShort=presetShort;
+// Image/H3 scene presets — sheet generation lives on the dedicated 캐릭터시트 tab (Qwen only).
+const scenePresets=presets.slice(1);
+const scenePresetShort=presetShort.slice(1);
+const h3PhotoPresets=scenePresets;
+const h3PhotoShort=scenePresetShort;
 const H3_PHOTO_PRESET_WRITER={
   [presets[1]]:'scene',
   [presets[2]]:'pov',
@@ -306,83 +309,48 @@ const H3_PHOTO_PRESET_WRITER={
   [presets[4]]:'none',
 };
 function normalizeH3PhotoPreset(d){
+  // Legacy drafts that still hold the removed sheet preset fall back to scene.
+  if(d?.preset===presets[0])return presets[1];
   return h3PhotoPresets.includes(d?.preset)?d.preset:presets[1];
 }
 function syncH3PhotoPreset(d){
   d.preset=normalizeH3PhotoPreset(d);
-  // Sheet generation is a Krea graph job, not a writer style preset.
-  d.imagePreset=d.preset===presets[0]?'none':(H3_PHOTO_PRESET_WRITER[d.preset]||'scene');
+  d.imagePreset=H3_PHOTO_PRESET_WRITER[d.preset]||'scene';
   return d;
 }
 function h3PhotoPresetPromptNote(d){
   syncH3PhotoPreset(d);
-  if(d.preset===presets[0])return '';
   return IMAGE_WRITER_PRESET_NOTES[d.imagePreset]||'';
 }
-// Sheet identity needs a photo reference + KreaSheetKSampler.reference (StoryImageConditioning).
-// Apply these whenever the sheet preset is selected so the user does not retune manually.
-function applySheetIdentityDefaults(d,owner=mode){
-  if(d.preset!==presets[0]){
-    d._sheetPresetActive=false;
-    return false;
-  }
-  const entering=!d._sheetPresetActive;
-  d._sheetPresetActive=true;
-  if(owner==='image_h3'){
-    d.branch='ref';
-    d.queueWriter=false;
-    d.writerBackend='qwen';
-    d.imagePreset='none';
-    setDraft('branch',d.branch,owner);
-    setDraft('queueWriter',false,owner);
-    setDraft('writerBackend','qwen',owner);
-    setDraft('imagePreset','none',owner);
-  }else if(owner==='image'){
-    d.branch='1';
-    d.writerBackend='qwen';
-    setDraft('branch','1',owner);
-    setDraft('writerBackend','qwen',owner);
-  }
-  d.imageSheetMethod=d.imageSheetMethod||'한 장으로 생성';
-  d.imageSheetQuality=d.imageSheetQuality||'20스텝';
-  d.imageSheetEngine=d.imageSheetEngine==='qwen'?'qwen':'krea2';
-  // Three-panel sheet is landscape; switch away from the H3 portrait default on first enter.
-  if(entering&&String(d.canvasRatio||'').includes('9:16')){
-    d.canvasRatio='16:9 (Landscape)';
-    setDraft('canvasRatio',d.canvasRatio,owner);
-  }
-  return true;
-}
-function h3SheetJobDraft(d){
-  // Character-sheet generation shares Krea's sheet sampler/graph; keep H3 UI draft fields.
-  // Identity defaults: photo branch, Qwen graph writer, no Gemma enrich gate, wide canvas.
-  applySheetIdentityDefaults(d,'image_h3');
+function sheetJobDraft(d){
+  // Dedicated sheet tab → image graph + KreaSheetKSampler with sheet_engine=Qwen 2.1.
+  const refs=filledKreaRefs(d,REF_MAX.sheet);
   const job={
     ...defaults('image'),
     branch:'1',
     preset:presets[0],
     prompt:(d.prompt||'').trim(),
     fixedConditions:'',
-    image:need(d.sheet||d.image,'참조 사진'),
-    imageSelectedFile:d.sheetSelectedFile||d.imageSelectedFile,
-    refCount:'1',
+    image:need(refs[0]||d.image,'참조 사진'),
+    imageSelectedFile:d.imageSelectedFile,
+    refCount:String(Math.max(1,refs.length||1)),
     imageSheetMethod:d.imageSheetMethod||'한 장으로 생성',
     imageSheetQuality:d.imageSheetQuality||'20스텝',
-    imageSheetEngine:d.imageSheetEngine==='qwen'?'qwen':'krea2',
+    imageSheetEngine:'qwen',
     canvasRatio:d.canvasRatio||'16:9 (Landscape)',
     megapixels:d.megapixels??1.5,
     seed:d.seed,
     seedPolicy:d.seedPolicy||'random',
     writerBackend:'qwen',
-    writingStyle:d.writingStyle==='enriched'?'enriched':'faithful',
+    writingStyle:'faithful',
     imagePreset:'none',
     queueWriter:false,
   };
-  filledH3ExtraRefs(d).forEach((ref,idx)=>{
-    const key=imageRefKey(idx+2);
-    job[key]=ref.file;
-    if(d[ref.key+'SelectedFile'])job[key+'SelectedFile']=d[ref.key+'SelectedFile'];
-    job.refCount=String(idx+2);
+  refs.forEach((file,idx)=>{
+    if(idx===0)return;
+    const key=imageRefKey(idx+1);
+    job[key]=file;
+    if(d[key+'SelectedFile'])job[key+'SelectedFile']=d[key+'SelectedFile'];
   });
   return job;
 }
@@ -452,15 +420,24 @@ function defaults(k){
   const g=configs[k]?.graph, n=i=>g[i].inputs;
   if(k==='writer')return {prompt:'',engine:'h3_video',wmode:'T2VA',target:'video',thinking:'off',model:'',written:'',
     writerBackend:'qwen',writingStyle:'faithful',imagePreset:'scene',refCount:'1',autoVram:'on'};
-  if(k==='image')return {prompt:n(67).value,fixedConditions:n(68).value,branch:String(n(19).index),preset:n(64).preset,canvasRatio:n(21).aspect_ratio,megapixels:n(21).megapixels,image:'',refCount:'1',
+  if(k==='image'){
+    const preset=scenePresets.includes(n(64).preset)?n(64).preset:presets[1];
+    return {prompt:n(67).value,fixedConditions:n(68).value,branch:String(n(19).index),preset,canvasRatio:n(21).aspect_ratio,megapixels:n(21).megapixels,image:'',refCount:'1',
     writerBackend:'qwen',writingStyle:'enriched',imagePreset:'none',
     instructionMode:String(n(29).value),rule32:n(32).value,rule33:n(33).value,rule34:n(34).value,rule35:n(35).value,
     negative:n(5).text,rebalance:String(n(28).index),upscale:n(26).mode,qualityTier:n(45).mode,
-    seed:n(7).seed,unet:n(1).unet_name,imageSheetMethod:n(64).sheet_method||'한 장으로 생성',imageSheetQuality:n(7).sheet_quality||'20스텝',
-    imageSheetEngine:n(7).sheet_engine==='Qwen 2.1'?'qwen':'krea2',...imageSamplingDefaults()};
+    seed:n(7).seed,unet:n(1).unet_name,...imageSamplingDefaults()};
+  }
+  if(k==='sheet'){
+    const ig=configs.image?.graph,sin=i=>ig[i].inputs;
+    return {prompt:'',image:'',refCount:'1',branch:'1',preset:presets[0],
+      canvasRatio:sin(21).aspect_ratio.includes('9:16')?'16:9 (Landscape)':sin(21).aspect_ratio,
+      megapixels:sin(21).megapixels,imageSheetMethod:sin(64).sheet_method||'한 장으로 생성',
+      imageSheetQuality:sin(7).sheet_quality||'20스텝',imageSheetEngine:'qwen',
+      seed:sin(7).seed,seedPolicy:'random',writerBackend:'qwen',writingStyle:'faithful',imagePreset:'none'};
+  }
   if(k==='image_h3')return {prompt:'',sheet:'',refCount:'1',image:'',branch:'ref',canvasRatio:'9:16 (Portrait)',megapixels:1.5,
     preset:presets[1],queueWriter:false,writerBackend:'gemma4',writingStyle:'faithful',imagePreset:'scene',autoVram:'on',
-    imageSheetMethod:'한 장으로 생성',imageSheetQuality:'20스텝',imageSheetEngine:'krea2',
     seed:n(7).seed,seedPolicy:'random',steps:n(7).steps,cfg:n(7).cfg,sampler:n(7).sampler_name,scheduler:n(7).scheduler,denoise:n(7).denoise,
     unet:n(1).unet_name,weightDtype:n(1).weight_dtype,clipName:n(2).clip_name,vaeName:n(3).vae_name,useVaeRef:true};
   if(k==='edit'){
@@ -594,7 +571,8 @@ function progressForJob(jobId){
 const prepQueue=[];
 let prepActive=null,prepPumping=false;
 function studioJobTitle(k,d){
-  if(k==='image')return 'Krea 2 이미지 생성';
+  if(k==='image')return d?.preset===presets[0]?'캐릭터 시트 생성':'Krea 2 이미지 생성';
+  if(k==='sheet')return '캐릭터 시트 생성';
   if(k==='image_h3')return 'H3 이미지 생성';
   if(k==='edit')return ({krea2:'Krea 2 이미지 편집',qwen:'Qwen 이미지 편집',h3:'H3 이미지 편집'})[d?.editEngine||editEngine()]||'이미지 편집';
   if(k==='video')return 'H3 영상 생성';
@@ -604,12 +582,12 @@ function studioJobTitle(k,d){
 }
 function needsClientEnrich(k,d){
   if(k==='edit')return true;
-  // Sheet preset uses Krea graph photo analysis — never client Gemma (prompt often empty).
   if(k==='image'&&normalizeWriterBackend(d)==='gemma4'&&d.preset!==presets[0])return true;
   if(k==='image_h3'&&d.queueWriter)return true;
   return false;
 }
 function engineKeyFor(k,d){
+  if(k==='sheet'||(k==='image'&&d?.preset===presets[0]))return 'image:qwen-sheet';
   if(k==='image')return 'image:krea2';
   if(k==='image_h3')return 'image:h3';
   if(k==='edit')return 'edit:'+(d.editEngine||editEngine());
@@ -635,7 +613,7 @@ function jobNoticeMode(jobOrItem){
   return jobOrItem?.noticeMode||jobOrItem?.k;
 }
 function jobBelongsToMode(j,m=mode){
-  // H3 sheet jobs run as k=image but stay visible on the image_h3 tab via noticeMode.
+  // Sheet jobs run as k=image but stay visible on the 캐릭터시트 tab via noticeMode.
   return !!j&&(j.k===m||j.noticeMode===m);
 }
 function setPrepStatus(job,prep,text){
@@ -745,12 +723,14 @@ async function openMode(k,{imageEngine,toolsTool:nextTool}={}){
     // Engine menu toggles only change the next-job preference — never unload here.
     const continuityTool=k==='tools'&&toolsTool()==='continuity';
     const configKey=k==='edit'?editConfigKey():k==='tools'?toolsConfigKey():k;
-    if(k!=='writer'&&!continuityTool&&!configs[configKey])configs[configKey]=await api('/mobile/config/'+configKey);
+    if(k==='sheet'){
+      if(!configs.image)configs.image=await api('/mobile/config/image');
+    }else if(k!=='writer'&&!continuityTool&&!configs[configKey])configs[configKey]=await api('/mobile/config/'+configKey);
     if(k==='tools'&&!continuityTool)configs.tools=configs[configKey];
     if(k==='image_h3'&&!configs.image)configs.image=await api('/mobile/config/image');
     if(k==='edit'&&!configs.edit)configs.edit=await api('/mobile/config/edit');
     try{await refreshProjects()}catch{/* Project list is optional for other tabs. */}
-    if(isImageMode(k)&&!imageRatios){
+    if((isImageMode(k)||isSheetMode(k))&&!imageRatios){
       const spec=(await api('/object_info/Resolution')).Resolution.input.required.aspect_ratio;
       imageRatios=Array.isArray(spec[0])?spec[0]:spec[1].options;
     }
@@ -798,6 +778,7 @@ async function openMode(k,{imageEngine,toolsTool:nextTool}={}){
     }
     if(mode!==k)return;
     if(isImageMode(k))$('#engine').textContent=configs[k].name;
+    if(k==='sheet')$('#engine').textContent='QWEN 2.1 · SHEET';
     if(k==='edit'){
       const cfg=configs[editConfigKey()]||configs.edit;
       $('#engine').textContent=cfg?.name||EDIT_ENGINES[editEngine()].label;
@@ -1078,7 +1059,7 @@ function canvasControls(p,d,{grid,sheetHint=false}={}){
     const step=grid??configs.image?.graph?.[21]?.inputs?.divisible_by??8;
     const [w,h]=canvasSize(ratioInput.value,mpInput.value,step);
     out.textContent='생성 크기 '+w+' × '+h+' px · '+(w*h/1e6).toFixed(2)+' MP';
-    if(sheetHint&&d.preset===presets[0]&&d.imageSheetQuality==='20+12스텝')
+    if(sheetHint&&d.imageSheetQuality==='20+12스텝')
       out.textContent+=' → 시트 보정 후 '+(w*1.5)+' × '+(h*1.5)+' px';
   }
   ratioInput.addEventListener('input',preview);mpInput.addEventListener('input',preview);preview();
@@ -1086,8 +1067,7 @@ function canvasControls(p,d,{grid,sheetHint=false}={}){
 let samplingChoices;
 function imageControls(parent){
   const details=adv(parent),summary=details.querySelector('summary'),box=el('div'),d=drafts.image;
-  const isSheet=d.preset===presets[0]&&configs.image.graph[7].class_type==='KreaSheetKSampler';
-  const describe=()=>{summary.textContent='모델·샘플링 설정 · '+(isSheet?d.imageSheetQuality:d.steps+'스텝')};
+  const describe=()=>{summary.textContent='모델·샘플링 설정 · '+d.steps+'스텝'};
   describe();details.append(box);
   function render(options){
     box.replaceChildren();
@@ -1112,10 +1092,6 @@ function imageControls(parent){
     const other=pair(box);
     num(other,'denoise','디노이즈',sampling.denoise[1].min,sampling.denoise[1].max,'any');
     select(other,'weightDtype','가중치 정밀도',choices(loader.weight_dtype));
-    if(isSheet){
-      for(const name of ['steps','cfg','sampler','scheduler','denoise'])box.querySelector('[name='+name+']').closest('label').remove();
-      row.remove();
-    }
     for(const input of box.querySelectorAll('select'))input.required=true;
     model.oninput=null;
     model.onchange=()=>{
@@ -1477,55 +1453,39 @@ function imageH3PictureNotes(d){
 function imageH3Controls(p,d){
   d.branch=d.branch==='text'?'text':'ref';
   syncH3PhotoPreset(d);
-  // Text-only cannot build an identity sheet — leave sheet/scene presets before locking identity defaults.
-  if(d.branch==='text'&&(d.preset===presets[0]||d.preset===presets[1])){
+  if(d.branch==='text'&&d.preset===presets[1]){
     d.preset=presets[4];syncH3PhotoPreset(d);setDraft('preset',d.preset,'image_h3');setDraft('imagePreset',d.imagePreset,'image_h3');
   }
-  applySheetIdentityDefaults(d,'image_h3');
-  const sheetGen=d.preset===presets[0];
   segment(p,'branch',[['text','글로 장면 묘사'],['ref','시트·참조로 생성']]);
   if(d.branch==='text'){
     p.append(el('p','참조 이미지 없이 텍스트만으로 H3 이미지를 생성합니다(Krea 「글로 장면 묘사」와 같은 경로). 해상도는 아래 비율·메가픽셀을 씁니다.','hint'));
   }else{
-    media(p,'sheet',sheetGen?'참조 사진 · 시트 생성용':'캐릭터 시트 · Picture 1','image');
-    p.append(el('p',sheetGen
-      ?'Krea와 같은 캐릭터 시트 생성입니다. 참조 사진의 얼굴/전신을 읽고 얼굴·전신 앞·뒤 시트를 만듭니다(Krea 시트 그래프).'
-      :'시트를 MiniMaxH3ImageConditioning의 <Picture 1>로 넣습니다. 얼굴 클로즈업·전신 앞·뒤를 읽고 시트 배치는 버립니다. 텍스트 인코더는 16GB VRAM 보호를 위해 CPU에서 실행합니다.','hint'));
+    media(p,'sheet','캐릭터 시트 · Picture 1','image');
+    p.append(el('p','시트를 MiniMaxH3ImageConditioning의 <Picture 1>로 넣습니다. 얼굴 클로즈업·전신 앞·뒤를 읽고 시트 배치는 버립니다. 텍스트 인코더는 16GB VRAM 보호를 위해 CPU에서 실행합니다. 새 시트는 「캐릭터시트」탭(Qwen)에서 만드세요.','hint'));
     const max=refMaxFor('image_h3'),count=imageRefCount(d,max);
     refSlotBar(p,'image_h3',{min:1,max,label:'참조 칸'});
-    for(let i=2;i<=count;i++)media(p,imageRefKey(i-1),'참조 '+i+(sheetGen?'':' · Picture 후보'),'image',i);
-    if(!sheetGen)p.append(el('p','「참조 칸 추가」로 최대 '+max+'장(시트 포함)까지 늘립니다. 비운 칸은 빼고, 채운 순서대로 <Picture 2>…에 붙습니다.','hint'));
+    for(let i=2;i<=count;i++)media(p,imageRefKey(i-1),'참조 '+i+' · Picture 후보','image',i);
+    p.append(el('p','「참조 칸 추가」로 최대 '+max+'장(시트 포함)까지 늘립니다. 비운 칸은 빼고, 채운 순서대로 <Picture 2>…에 붙습니다.','hint'));
   }
   select(p,'preset','사진 프리셋',h3PhotoPresets.map((v,i)=>[v,h3PhotoShort[i]]),true);
-  if(d.preset===presets[0]){
-    select(p,'imageSheetMethod','시트 생성 방식',['한 장으로 생성','세 시점 따로 생성'],true);
-    select(p,'imageSheetQuality','캐릭터 시트 생성 품질',['20스텝','20+12스텝'],true);
-    select(p,'imageSheetEngine','시트 생성 엔진',[['krea2','Krea 2'],['qwen','Qwen 2.1']],true);
-    p.append(el('p',sheetFramingHint(d.imageSheetMethod||'한 장으로 생성'),'hint'));
-    p.append(el('p','전신 앞/뒤는 선택한 엔진으로 그립니다(얼굴 초상은 Qwen). 시트 프리셋이면 참조 사진·정체성 고정이 자동입니다. 생성 후 H3 장면 프리셋에서 시트로 쓰세요.','hint'));
-  }
   if(d.branch==='ref'&&d.preset===presets[1])p.append(el('p','시트 PNG를 Picture 1에 넣고, 장면 설명에 새 행동·배경을 적으세요. 시트 배치는 버리고 한 장짜리 장면으로 그립니다.','hint'));
   if(d.preset===presets[2])p.append(el('p','촬영자 눈높이 1인칭. 손·팔·전방만 묘사하고 촬영자 얼굴/전신은 넣지 마세요.','hint'));
   if(d.preset===presets[3])p.append(el('p','아이폰 핸드헬드 일상 스냅. 온카메라 플래시·딱딱한 그림자·살짝 과노출을 허용합니다.','hint'));
-  if(d.branch==='text'&&(d.preset===presets[0]||d.preset===presets[1]))
-    p.append(el('p','텍스트 전용에서는 시트 프리셋 대신 「없음」·POV·아이폰을 쓰세요.','hint'));
-  field(p,'prompt',sheetGen?'장면 설명 · 선택':'장면 설명','area',{required:!sheetGen,placeholder:sheetGen
-    ?'비워도 됩니다. 있으면 시트 분위기 힌트로만 씁니다.'
-    :(d.branch==='text'
+  if(d.branch==='text'&&d.preset===presets[1])
+    p.append(el('p','텍스트 전용에서는 「없음」·POV·아이폰을 쓰세요.','hint'));
+  field(p,'prompt','장면 설명','area',{required:true,placeholder:d.branch==='text'
     ?'누가 무엇을 하는지 글로만 적으세요.'
-    :(d.preset===presets[2]?'앞에서 보이는 장면과 손·동작을 적으세요.':'누가 무엇을 하는지. 작성기를 켜면 사진 프리셋·첨부 참조를 반영해 영문으로 정리합니다.'))});
-  if(d.branch==='ref'&&!sheetGen&&!d.prompt)d.prompt=H3_SHEET_PROMPT;
-  if((d.branch==='text'||sheetGen)&&d.prompt===H3_SHEET_PROMPT){d.prompt='';setDraft('prompt','','image_h3')}
-  canvasControls(p,d,{grid:sheetGen?8:32,sheetHint:sheetGen});
+    :(d.preset===presets[2]?'앞에서 보이는 장면과 손·동작을 적으세요.':'누가 무엇을 하는지. 작성기를 켜면 사진 프리셋·첨부 참조를 반영해 영문으로 정리합니다.')});
+  if(d.branch==='ref'&&!d.prompt)d.prompt=H3_SHEET_PROMPT;
+  if(d.branch==='text'&&d.prompt===H3_SHEET_PROMPT){d.prompt='';setDraft('prompt','','image_h3')}
+  canvasControls(p,d,{grid:32});
   const writer=el('label',undefined,'writer-option'),writerOn=el('input');
-  writerOn.type='checkbox';writerOn.name='queueWriter';writerOn.checked=!!d.queueWriter&&!sheetGen;
-  writerOn.disabled=sheetGen;
-  writer.append(writerOn,el('span',sheetGen?'시트 생성은 작성기 없이 바로 생성':'프롬프트 작성 후 생성'));p.append(writer);
+  writerOn.type='checkbox';writerOn.name='queueWriter';writerOn.checked=!!d.queueWriter;
+  writer.append(writerOn,el('span','프롬프트 작성 후 생성'));p.append(writer);
   writerOn.onchange=()=>{setDraft('queueWriter',writerOn.checked,'image_h3');draw();p.querySelector('[name=queueWriter]')?.focus({preventScroll:true})};
-  if(writerOn.checked&&!sheetGen){
+  if(writerOn.checked){
     d.autoVram??='on';
     syncH3PhotoPreset(d);
-    // Photo preset is the UX source of truth — hide duplicate writer preset picker.
     writerBackendControls(p,d,{showPresets:false,hint:normalizeWriterBackend(d)==='gemma4'
       ?(d.branch==='text'?'시작 순서가 되면 Gemma4가 텍스트만으로 영문 프롬프트를 작성합니다.':'시작 순서가 되면 사진 프리셋·첨부 시트로 Gemma4가 작성합니다.')
       :(d.branch==='text'?'시작 순서가 되면 QwenVL이 텍스트만으로 영문 프롬프트를 작성합니다.':'시작 순서가 되면 사진 프리셋·첨부 시트로 QwenVL이 작성합니다.')});
@@ -1741,30 +1701,22 @@ function seedControls(p){
 }
 function imageRuleId(d){return (d.branch==='0'?32:34)+Number(d.instructionMode)}
 function imagePromptControls(p,d){
-  applySheetIdentityDefaults(d,'image');
+  if(d.preset===presets[0]){d.preset=presets[1];setDraft('preset',d.preset,'image')}
   const textMode=d.branch==='0',id=imageRuleId(d);
   segment(p,'branch',[['0','글로 장면 묘사'],['1','참조 사진을 보고 묘사']]);
   if(!textMode){
     const max=refMaxFor('image'),count=imageRefCount(d,max);
     refSlotBar(p,'image',{min:1,max,label:'참조 칸'});
     for(let i=1;i<=count;i++)media(p,imageRefKey(i),'참조 '+i,'image',i);
-    p.append(el('p','기존 캐릭터 시트도 여기 참조 사진으로 넣습니다(별도 시트 칸 없음). 얼굴은 클로즈업·몸은 전신 칸을 읽고 시트 배치는 버립니다.',
+    p.append(el('p','기존 캐릭터 시트도 여기 참조 사진으로 넣습니다(별도 시트 칸 없음). 얼굴은 클로즈업·몸은 전신 칸을 읽고 시트 배치는 버립니다. 새 시트는 「캐릭터시트」탭에서 만드세요.',
     'hint'));
     p.append(el('p','지칭 예: 「1번 사진」「사진 2」「photo 1」(영문 프롬프트는 Reference photo 1). 채운 칸만 순서대로 전송 · 상한 '+max+'장.',
     'hint'));
   }
   const row=pair(p);
-  select(row,'preset','사진 프리셋 · #64',presets.map((v,i)=>[v,presetShort[i]]),true);
+  select(row,'preset','사진 프리셋 · #64',scenePresets.map((v,i)=>[v,scenePresetShort[i]]),true);
   select(row,'instructionMode','작성 지침 · #29',[['0','Safe'],['1','Mature']],true);
   if(d.preset===presets[1])p.append(el('p','시트 PNG를 참조 사진에 넣고, 장면 설명에 새 행동·배경을 적으세요. 시트 배치는 버리고 한 장짜리 장면으로 그립니다.','hint'));
-  if(d.preset===presets[0]&&configs.image.graph[7].class_type==='KreaSheetKSampler'){
-    select(p,'imageSheetMethod','시트 생성 방식',['한 장으로 생성','세 시점 따로 생성'],true);
-    select(p,'imageSheetQuality','캐릭터 시트 생성 품질',['20스텝','20+12스텝'],true);
-    select(p,'imageSheetEngine','시트 생성 엔진',[['krea2','Krea 2'],['qwen','Qwen 2.1']],true);
-    p.append(el('p',sheetFramingHint(d.imageSheetMethod),'hint'));
-    p.append(el('p','전신 앞/뒤는 선택한 엔진으로 그립니다(얼굴 초상은 Qwen). 시트 프리셋이면 참조 모드·정체성 고정이 자동 적용됩니다.',
-    'hint'));
-  }
   field(p,'prompt','장면 설명 · 자연스럽게 구체화','area',{placeholder:'예: 퇴근길 지하철에 앉아 있다. 지친 표정과 어깨 자세는 자연스럽게.'});
   field(p,'fixedConditions','고정 조건 · 의미 그대로 유지','area',{placeholder:'예: 흰 셔츠. 오른쪽 다리를 왼쪽 위에 꼰다. 카메라를 보지 않는다.'});
   writerBackendControls(p,d,{hint:normalizeWriterBackend(d)==='gemma4'
@@ -1780,11 +1732,33 @@ function imagePromptControls(p,d){
   preview.disabled=locked.has('image')||Array.from(filesPending).some(key=>key.startsWith('image:'));p.append(preview);
   if(d.english)p.append(el('p','최근 영문 정리 · '+d.english,'written'));
 }
+function sheetControls(p,d){
+  d.imageSheetEngine='qwen';
+  d.imageSheetMethod=d.imageSheetMethod||'한 장으로 생성';
+  d.imageSheetQuality=d.imageSheetQuality||'20스텝';
+  if(String(d.canvasRatio||'').includes('9:16')){
+    d.canvasRatio='16:9 (Landscape)';
+    setDraft('canvasRatio',d.canvasRatio,'sheet');
+  }
+  p.append(el('p','Qwen 2.1로 얼굴·전신 앞·뒤 캐릭터 시트를 만듭니다. 흰 스튜디오 배경·직립 포즈가 기본입니다.','hint'));
+  const max=refMaxFor('sheet'),count=imageRefCount(d,max);
+  refSlotBar(p,'sheet',{min:1,max,label:'참조 칸'});
+  for(let i=1;i<=count;i++)media(p,imageRefKey(i),i===1?'참조 사진 · 시트 생성용':'추가 참조 '+i,'image',i);
+  p.append(el('p','얼굴·전신이 보이게 참조를 넣으세요. 채운 칸만 순서대로 씁니다.','hint'));
+  select(p,'imageSheetMethod','시트 생성 방식',['한 장으로 생성','세 시점 따로 생성'],true);
+  select(p,'imageSheetQuality','캐릭터 시트 생성 품질',['20스텝','20+12스텝'],true);
+  p.append(el('p',sheetFramingHint(d.imageSheetMethod),'hint'));
+  p.append(el('p','엔진 · Qwen 2.1 고정(얼굴 초상도 Qwen). 이미지 탭에는 시트 생성이 없습니다.','hint'));
+  field(p,'prompt','장면 설명 · 선택','area',{placeholder:'비워도 됩니다. 있으면 시트 분위기 힌트로만 씁니다.'});
+  canvasControls(p,d,{grid:8,sheetHint:true});
+  seedControls(p);
+}
 function draw(){
   const p=$('#fields'),d=drafts[mode];p.replaceChildren();const k=mode;
   if(isImageMode(k))imageEngineToggle(p);
   if(k==='image')imagePromptControls(p,d);
   if(k==='image_h3')imageH3Controls(p,d);
+  if(k==='sheet')sheetControls(p,d);
   if(k==='edit')editControls(p,d);
   if(k==='video')segment(p,'branch',[['ref','이미지로 시작'],['text','텍스트로 시작']]);
   if(k==='video'&&d.branch==='ref'){
@@ -1800,12 +1774,12 @@ function draw(){
       select(p,'sheetMethod','시트 생성 방식',['한 장으로 생성','세 시점 따로 생성'],true);
       select(p,'sheetQuality','캐릭터 시트 생성 품질',['20스텝','20+12스텝'],true);
       p.append(el('p',sheetFramingHint(d.sheetMethod||'한 장으로 생성'),'hint'));
-      p.append(el('p','이미지 탭의 「캐릭터 시트 · 얼굴 / 전신 앞 / 전신 뒤」와 같은 방식입니다. 시트가 없으면 이미지 탭에서 만든 뒤 여기서 고르세요.','hint'));
-      p.append(button('이미지 탭에서 시트 만들기',async()=>{
-        await openMode('image',{imageEngine:'krea2'});
-        Object.assign(drafts.image,{preset:presets[0],branch:'1',imageSheetMethod:d.sheetMethod||'한 장으로 생성',imageSheetQuality:d.sheetQuality||'20스텝'});
-        if(d.image)selectMedia('image','image',d.image,d.imageSelectedFile?.label||d.image.split('/').pop());
-        save();draw();message('캐릭터 시트 프리셋을 열었습니다. 생성 후 결과에서 「영상 생성에 사용」또는 이 탭의 시트 칸에 넣으세요.');
+      p.append(el('p','캐릭터시트 탭(Qwen)과 같은 방식입니다. 시트가 없으면 그 탭에서 만든 뒤 여기서 고르세요.','hint'));
+      p.append(button('캐릭터시트 탭에서 만들기',async()=>{
+        await openMode('sheet');
+        Object.assign(drafts.sheet,{imageSheetMethod:d.sheetMethod||'한 장으로 생성',imageSheetQuality:d.sheetQuality||'20스텝',imageSheetEngine:'qwen'});
+        if(d.image)selectMedia('sheet','image',d.image,d.imageSelectedFile?.label||d.image.split('/').pop());
+        save();draw();message('캐릭터시트 탭을 열었습니다. 생성 후 결과에서 「영상 생성에 사용」또는 이 탭의 시트 칸에 넣으세요.');
       }));
     }
   }
@@ -1859,9 +1833,9 @@ function draw(){
       if(d.wmode!=='T2VA')media(p,'image','프롬프트용 이미지','image');
     }
   }
-  if(k!=='image'&&k!=='image_h3'&&k!=='edit'&&k!=='tools')field(p,'prompt',k==='extend'?'이어질 행동':'장면과 행동','area',
+  if(k!=='image'&&k!=='image_h3'&&k!=='sheet'&&k!=='edit'&&k!=='tools')field(p,'prompt',k==='extend'?'이어질 행동':'장면과 행동','area',
     {required:true,placeholder:'누가 무엇을 하는지 적으세요.'});
-  if(k!=='image'&&k!=='image_h3'&&k!=='edit'&&k!=='tools'&&!(k==='writer'&&(d.engine==='gemma4_image'||d.engine==='qwen_image')))filmingChoices(p,d);
+  if(k!=='image'&&k!=='image_h3'&&k!=='sheet'&&k!=='edit'&&k!=='tools'&&!(k==='writer'&&(d.engine==='gemma4_image'||d.engine==='qwen_image')))filmingChoices(p,d);
   if(k==='video'||k==='extend'){
     const label=el('label',undefined,'writer-option'),check=el('input');check.type='checkbox';check.name='queueWriter';
     check.checked=!!d.queueWriter;label.append(check,el('span','현재 Writer 설정으로 프롬프트 작성 후 생성'));p.append(label);
@@ -1874,8 +1848,10 @@ function draw(){
       hint.id='writer-queue-help';check.setAttribute('aria-describedby',hint.id);p.append(hint);
     }
   }
-  if(k==='image'){
-    canvasControls(p,d,{sheetHint:true});
+  if(k==='sheet'){
+    /* Controls rendered in sheetControls(). */
+  }else if(k==='image'){
+    canvasControls(p,d);
     imageControls(p);
     const output=el('details');output.append(el('summary','네거티브 프롬프트 · Rebalance · 업스케일'));p.append(output);
     field(output,'negative','네거티브 프롬프트 · #5','area');
@@ -1915,13 +1891,49 @@ function draw(){
       const a=adv(p);select(a,'autoVram','작성 직전 VRAM 비우기',[['on','켬'],['off','끔']]);
     }
   }
-  if(k!=='writer'&&k!=='edit'&&k!=='tools')showLoras(p,k);
+  if(k!=='writer'&&k!=='edit'&&k!=='tools'&&k!=='sheet')showLoras(p,k);
   $('#run').disabled=locked.has(k)||Array.from(filesPending).some(x=>x.startsWith(k+':'));
   $('#run').textContent=locked.has(k)?'처리 중…':modes[k][3];
   showResult();
 }
+function forceExtendSheetQwen(g){
+  // Character-sheet StoryImageConditioning path → Qwen 2.1. H3 video UNET/CLIP stay untouched.
+  const mid='9100',cid='9101',vid='9102';
+  g[mid]={class_type:'DirectImageDiffusionLoader',inputs:{unet_name:'qwen-image-2.1-UC-BF16.gguf',weight_dtype:'default'},_meta:{title:'시트 · Qwen'}};
+  g[cid]={class_type:'CLIPLoader',inputs:{clip_name:'qwen3vl_8b_int8_convrot.safetensors',type:'qwen_image',device:'default'},_meta:{title:'시트 · Qwen CLIP'}};
+  g[vid]={class_type:'VAELoader',inputs:{vae_name:'qwen_image_2.1_vae_bf16.safetensors'},_meta:{title:'시트 · Qwen VAE'}};
+  const sic=new Set();
+  for(const [id,node] of Object.entries(g)){
+    if(node.class_type!=='StoryImageConditioning')continue;
+    sic.add(String(id));
+    node.inputs.family='Qwen Image 2.1 Base';
+    node.inputs.model=[mid,0];
+    node.inputs.clip=[cid,0];
+    node.inputs.vae=[vid,0];
+  }
+  for(const [id,node] of Object.entries(g)){
+    if(node.class_type!=='ConditioningKrea2Rebalance')continue;
+    const src=node.inputs.conditioning;
+    if(!Array.isArray(src)||!sic.has(String(src[0])))continue;
+    for(const other of Object.values(g)){
+      for(const [key,val] of Object.entries(other.inputs||{})){
+        if(Array.isArray(val)&&String(val[0])===String(id))other.inputs[key]=src;
+      }
+    }
+  }
+  for(const node of Object.values(g)){
+    for(const [key,val] of Object.entries(node.inputs||{})){
+      if(Array.isArray(val)&&String(val[0])==='62'&&(key==='vae'||node.class_type==='VAEDecode'||node.class_type==='VAEEncode'))
+        node.inputs[key]=[vid,0];
+    }
+  }
+}
 function graphFor(k,d){
-  const source=k==='tools'?(configs.tools||configs.face_fix):configs[k];
+  if(k==='sheet'){
+    d={...d,preset:presets[0],branch:'1',imageSheetEngine:'qwen',imagePreset:'none',writerBackend:'qwen'};
+    k='image';
+  }
+  const source=k==='tools'?(configs.tools||configs.face_fix):(k==='image'?configs.image:configs[k]);
   const g=JSON.parse(JSON.stringify(source.graph)), n=i=>g[i].inputs;
   if(d.seedPolicy==='random')d.seed=crypto.getRandomValues(new Uint32Array(1))[0];
   if(k==='tools'){
@@ -2053,7 +2065,8 @@ function graphFor(k,d){
     Object.assign(n(7),{seed:+d.seed,steps:+d.steps,cfg:+d.cfg,sampler_name:d.sampler,scheduler:d.scheduler,denoise:+d.denoise});
     if(g[7].class_type==='KreaSheetKSampler'){
       n(7).sheet_quality=d.imageSheetQuality||'20스텝';
-      n(7).sheet_engine=d.imageSheetEngine==='qwen'?'Qwen 2.1':'Krea 2';
+      // Character-sheet generation is Qwen-only (dedicated tab + any leftover sheet draft).
+      n(7).sheet_engine=d.preset===presets[0]?'Qwen 2.1':(d.imageSheetEngine==='qwen'?'Qwen 2.1':'Krea 2');
     }
     if('sheet_method' in n(64))n(64).sheet_method=d.imageSheetMethod||'한 장으로 생성';
     n(64).scene_request=(d.preset!==presets[0]&&d.preset!==presets[presets.length-1])?(d.prompt||'').trim():'';
@@ -2125,6 +2138,7 @@ function graphFor(k,d){
     Object.assign(n(20),filmingInputs(d));
     if(d.restore==='2')n(44).image=need(d.manual,'첫 프레임');
     Object.assign(n(43),{'눈썹 결':+d.brow,'피부톤':+d.skin});
+    forceExtendSheetQwen(g);
   }
   const slots=loraSlots(k,k==='video'&&d.branch==='ref'&&d.pov==='on');
   for(const id of slots){
@@ -2456,7 +2470,7 @@ async function runStudioQueuedJob(item){
     if(job){
       job.id=result.prompt_id;job.status='대기 중';job.prep=null;job.english=k==='edit'?d.english:job.english;
       job.brief=String(brief||'').trim().slice(0,100);
-      job.title=(item.noticeMode==='image_h3'&&k==='image'&&d.preset===presets[0])
+      job.title=(item.noticeMode==='sheet'&&k==='image'&&d.preset===presets[0])
         ?'캐릭터 시트 생성':studioJobTitle(k,d);
     }
     save();
@@ -2492,7 +2506,7 @@ function enqueueStudioJob(k,d,preview=false,{noticeMode}={}){
   const id='prep-'+uuid();
   const brief=d.prompt||(k==='image'&&(d.fixedConditions||d.image))||(k==='image_h3'&&d.sheet)||(k==='tools'&&(d.video||d.sheet))||'';
   const notice=noticeMode||k;
-  const title=k==='image'&&d.preset===presets[0]&&notice==='image_h3'?'캐릭터 시트 생성':studioJobTitle(k,d);
+  const title=(notice==='sheet'||(k==='sheet'))?'캐릭터 시트 생성':studioJobTitle(k,d);
   const job={id,k,preview,when:Date.now(),status:'처리 중',prep:'queued',title,
     brief:String(brief||'').trim().slice(0,100),noticeMode:notice};
   const snap=JSON.parse(JSON.stringify(d));
@@ -2527,22 +2541,17 @@ async function submitStudio(preview=false){
     return;
   }
   if(k==='edit'&&!d.image){message('편집할 이미지를 선택하세요.');return}
-  if(k==='image'&&d.preset===presets[0]){
-    applySheetIdentityDefaults(d,'image');
-    if(!filledKreaRefs(d).length){message('시트 생성용 참조 사진을 선택하세요.');return}
-  }
-  if(k==='image_h3'&&d.preset===presets[0]){
-    applySheetIdentityDefaults(d,'image_h3');
-    if(!(d.sheet||d.image)){message('시트 생성용 참조 사진을 선택하세요.');return}
+  if(k==='sheet'){
     if(!configs.image){
       try{configs.image=await api('/mobile/config/image')}
-      catch(err){message(studioSubmitError(err)||'Krea 시트 그래프를 불러오지 못했습니다.');return}
+      catch(err){message(studioSubmitError(err)||'시트 그래프를 불러오지 못했습니다.');return}
     }
-    if(!configs.image){message('Krea 시트 그래프를 아직 불러오지 못했습니다. 잠시 후 다시 시도하세요.');return}
-    try{enqueueStudioJob('image',h3SheetJobDraft(d),preview,{noticeMode:'image_h3'})}
+    if(!filledKreaRefs(d,REF_MAX.sheet).length){message('시트 생성용 참조 사진을 선택하세요.');return}
+    try{enqueueStudioJob('image',sheetJobDraft(d),preview,{noticeMode:'sheet'})}
     catch(err){message(err.message||String(err));showResult()}
     return;
   }
+  if(k==='image'&&d.preset===presets[0]){d.preset=presets[1];setDraft('preset',d.preset,'image')}
   if(k==='image_h3'&&d.branch!=='text'&&!d.sheet){message('캐릭터 시트를 선택하세요.');return}
   if(k==='image_h3'&&d.branch==='text'&&!d.prompt.trim()){message('장면 설명을 입력하세요.');return}
   if(k==='tools'){
