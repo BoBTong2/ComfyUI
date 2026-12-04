@@ -52,7 +52,13 @@ async def health(_request):
     return web.json_response({"ok": True, "service": "phone-studio"}, headers={"Cache-Control": "no-store"})
 
 
-@ROUTES.get("/mobile/{asset:studio.css|studio.mjs}")
+@ROUTES.get("/mobile/continuity")
+async def continuity_page(_request):
+    # Same-origin Continuity Timeline shell for Frame Studio «기타 툴».
+    return web.FileResponse(ROOT / "continuity.html", headers={"Cache-Control": "no-cache"})
+
+
+@ROUTES.get("/mobile/{asset:studio.css|studio.mjs|continuity.mjs}")
 async def asset(request):
     return web.FileResponse(ROOT / request.match_info["asset"], headers={"Cache-Control":"no-cache"})
 

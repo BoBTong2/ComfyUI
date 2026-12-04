@@ -97,6 +97,14 @@ dialog{padding:18px;width:min(94%,580px);max-height:82dvh;border:1px solid var(-
 .filming-choices label{display:inline-flex;align-items:center;gap:6px;min-height:44px;cursor:pointer}
 .filming-choices input{margin:0;accent-color:var(--accent)}
 
+.continuity-frame{display:block;width:100%;min-height:min(78dvh,720px);height:78dvh;border:1px solid var(--line);border-radius:8px;background:var(--media)}
+body.continuity-page header a{color:var(--accent);font-weight:600;text-decoration:none;min-height:44px;display:inline-flex;align-items:center}
+body.continuity-embed header{display:none}
+body.continuity-embed main{padding-top:12px;padding-bottom:24px}
+body.continuity-page .list button[aria-current=true]{background:var(--selected);color:var(--accent);border-color:var(--selected-line)}
+body.continuity-page .project-panel{border:1px solid var(--line);border-radius:8px;padding:14px;margin:0 0 18px;background:var(--surface)}
+body.tools-continuity .send{display:none}
+
 @media(min-width:1024px){
   body{--workspace:1440px;--edge:max(32px,calc((100% - var(--workspace))/2 + 32px))}
   header{padding:12px var(--edge);min-height:68px}

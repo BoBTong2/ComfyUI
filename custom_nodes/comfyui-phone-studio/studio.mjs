@@ -2,7 +2,19 @@ const $=s=>document.querySelector(s);
 const el=(tag,text,cls)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n};
 const button=(label,fn)=>{const b=el('button',label);b.type='button';b.onclick=()=>Promise.resolve().then(fn).catch(error=>message(error.message));return b};
 const modes={image:['이미지','이미지 생성','KREA 2 TURBO','이미지 생성하기','▧'],image_h3:['이미지','이미지 생성','MINIMAX H3 IMAGE','이미지 생성하기','▧'],edit:['편집','이미지 편집','KREA 2 EDIT','편집하기','✎'],video:['영상','영상 생성','MINIMAX H3 · POV','영상 생성하기','▷'],extend:['이어가기','영상 이어가기','MINIMAX H3 · CONTINUE','이어 만들기','⇢'],tools:['기타 툴','Face Fix','PIXELAI · H3 FACE FIX','얼굴 고치기','⚙'],writer:['Writer','프롬프트 작성','H3 PROMPT WRITER','프롬프트 작성하기','✍']};
+const TOOLS={
+  face_fix:{heading:'Face Fix',engine:'PIXELAI · H3 FACE FIX',run:'얼굴 고치기',title:'H3 Face Fix'},
+  continuity:{heading:'Continuity Studio',engine:'H3 CONTINUITY · TIMELINE',run:'Continuity',title:'Continuity Studio'},
+};
+const toolsTool=()=>TOOLS[stored.toolsTool]?stored.toolsTool:'face_fix';
 const toolsConfigKey=()=>'face_fix';
+function applyToolsChrome(){
+  const tool=TOOLS[toolsTool()];
+  modes.tools[1]=tool.heading;modes.tools[2]=tool.engine;modes.tools[3]=tool.run;
+  document.body.classList.toggle('tools-continuity',mode==='tools'&&toolsTool()==='continuity');
+  if(mode!=='tools')return;
+  $('#heading').textContent=tool.heading;$('#engine').textContent=tool.engine;$('#run').textContent=tool.run;
+}
 const projectStorageKey='frame-phone-project';
 let activeProject=null, projectList=[];
 const isImageMode=k=>k==='image'||k==='image_h3';
@@ -148,7 +160,7 @@ let lastStartedEngineKey=null;
 const priorImage=stored.drafts?.image;
 const drafts={...stored.drafts,image:stored.drafts?.sceneImage}, jobs=stored.jobs||[], configs={}, locked=new Set(), filesPending=new Set();
 let mode=modes[stored.mode]?stored.mode:'image', libRequest=0, modelList=[], loras=[];
-const save=()=>{try{localStorage.setItem(key,JSON.stringify({mode,imageEngine:stored.imageEngine||(mode==='image_h3'?'h3':'krea2'),editEngine:editEngine(),drafts:{...drafts,image:priorImage,sceneImage:drafts.image},jobs:jobs.slice(0,40)}))}catch{}};
+const save=()=>{try{localStorage.setItem(key,JSON.stringify({mode,imageEngine:stored.imageEngine||(mode==='image_h3'?'h3':'krea2'),editEngine:editEngine(),toolsTool:toolsTool(),drafts:{...drafts,image:priorImage,sceneImage:drafts.image},jobs:jobs.slice(0,40)}))}catch{}};
 const message=t=>{$('#notice').textContent=t||''};
 const DISCONNECT_NOTICE='PC 연결이 끊겼습니다. ComfyUI(8188)와 Tailscale을 확인하세요.';
 function isMemoryFailure(text){
@@ -584,7 +596,7 @@ function studioJobTitle(k,d){
   if(k==='edit')return ({krea2:'Krea 2 이미지 편집',qwen:'Qwen 이미지 편집',h3:'H3 이미지 편집'})[d?.editEngine||editEngine()]||'이미지 편집';
   if(k==='video')return 'H3 영상 생성';
   if(k==='extend')return 'H3 영상 이어가기';
-  if(k==='tools')return 'H3 Face Fix';
+  if(k==='tools')return TOOLS[toolsTool()].title;
   return modes[k]?.[1]||k;
 }
 function needsClientEnrich(k,d){
@@ -707,27 +719,31 @@ async function prepareEngineVram({label='모델 메모리',requireIdle=true}={})
   }
   return status||null;
 }
-async function openMode(k,{imageEngine}={}){
+async function openMode(k,{imageEngine,toolsTool:nextTool}={}){
   // Explicit engine from the Krea/H3 toggle wins. Nav "이미지" restores the saved preference.
   if(imageEngine==='krea2'||imageEngine==='h3')stored.imageEngine=imageEngine;
+  if(nextTool&&TOOLS[nextTool])stored.toolsTool=nextTool;
   if(k==='image'&&stored.imageEngine==='h3')k='image_h3';
   else if(k==='image')stored.imageEngine='krea2';
   if(k==='image_h3')stored.imageEngine='h3';
+  if(!(k==='tools'&&toolsTool()==='continuity'))h3cStop();
   mode=k;save();$('#fields').replaceChildren();$('#result').replaceChildren();message('');$('#run').disabled=true;
   $('#writer-result-link').hidden=true;
   if(k==='writer'){
     drafts.writer??=defaults('writer');
     showResult();void syncLatestWriter();
   }
+  applyToolsChrome();
   $('#heading').textContent=modes[k][1];$('#engine').textContent=modes[k][2];$('#run').textContent=modes[k][3];
   for(const b of document.querySelectorAll('nav button')){
     if(b.dataset.mode===imageNavMode(k))b.setAttribute('aria-current','page');else b.removeAttribute('aria-current');
   }
   try{
     // Engine menu toggles only change the next-job preference — never unload here.
+    const continuityTool=k==='tools'&&toolsTool()==='continuity';
     const configKey=k==='edit'?editConfigKey():k==='tools'?toolsConfigKey():k;
-    if(k!=='writer'&&!configs[configKey])configs[configKey]=await api('/mobile/config/'+configKey);
-    if(k==='tools')configs.tools=configs[configKey];
+    if(k!=='writer'&&!continuityTool&&!configs[configKey])configs[configKey]=await api('/mobile/config/'+configKey);
+    if(k==='tools'&&!continuityTool)configs.tools=configs[configKey];
     if(k==='image_h3'&&!configs.image)configs.image=await api('/mobile/config/image');
     if(k==='edit'&&!configs.edit)configs.edit=await api('/mobile/config/edit');
     try{await refreshProjects()}catch{/* Project list is optional for other tabs. */}
@@ -1229,6 +1245,222 @@ function editEngineToggle(p){
   p.append(box);
   p.append(el('p','메뉴에서 엔진만 바꾸면 설정만 바뀝니다. 모델 해제는 이 편집 작업이 실제로 시작될 때 합니다. 기본 · Krea2 Turbo 10/CFG1 · Qwen 8/CFG1 · H3 6/CFG1.','hint'));
 }
+function toolsToolToggle(p){
+  const box=el('div',undefined,'segments');
+  const current=toolsTool();
+  for(const [value,title] of [['face_fix','Face Fix'],['continuity','Continuity Studio']]){
+    const b=button(title,()=>{
+      if(current===value)return;
+      openMode('tools',{toolsTool:value});
+    });
+    b.setAttribute('aria-pressed',String(current===value));
+    box.append(b);
+  }
+  p.append(box);
+}
+const H3C_API='/h3c/api/v1';
+const H3C_PROFILE='native-turbo4-mainpc';
+const H3C_SETTINGS={width:1024,height:576,context_frames:22,carry_audio:true,ref_image_size:'match'};
+const H3C_FRAMES=[['39','약 1.6초 · 39f'],['56','약 2.3초 · 56f'],['73','약 3.0초 · 73f'],['90','약 3.8초 · 90f']];
+const h3c={caps:null,projects:[],project:null,job:null,timer:null,
+  draft:{name:'',prompt:'',frames:'39',cut:false,clipPrompt:'',clipFrames:'39'}};
+function h3cStop(){if(h3c.timer){clearTimeout(h3c.timer);h3c.timer=null}}
+function h3cId(){return crypto.randomUUID?.()||('h3c'+Math.random().toString(16).slice(2)+Date.now().toString(16))}
+async function h3cApi(path,{method='GET',body,key,timeoutMs=30000}={}){
+  const headers={Accept:'application/json'};
+  if(body!==undefined)headers['Content-Type']='application/json';
+  if(key)headers['Idempotency-Key']=key;
+  let response;
+  try{response=await fetch(H3C_API+path,{method,headers,body:body===undefined?undefined:JSON.stringify(body),
+    signal:AbortSignal.timeout(timeoutMs),cache:'no-store'})}
+  catch(err){throw Object.assign(Error('Continuity API에 연결하지 못했습니다.'),{cause:err,offline:true})}
+  let data=null;try{data=await response.json()}catch{data=null}
+  if(!response.ok)throw Object.assign(Error(data?.error?.message||('HTTP '+response.status)),{status:response.status,data});
+  return data;
+}
+function h3cReadyProfile(){
+  const list=h3c.caps?.profiles||[];
+  return list.find(p=>p.id===H3C_PROFILE&&p.ready)||list.find(p=>p.ready)||list[0]||null;
+}
+function h3cBoxId(index){return index===0?'opening':('clip_'+String(index+1).padStart(2,'0'))}
+function h3cField(parent,name,label,type,opts={}){
+  const wrap=el('label',undefined,'field');wrap.append(el('span',label));let input;
+  if(type==='select'){input=el('select');for(const o of opts.items||[]){const [v,t]=Array.isArray(o)?o:[o,o];input.add(new Option(t,v))}}
+  else{input=el(type==='area'?'textarea':'input');if(type!=='area')input.type=type;
+    for(const a of ['placeholder','required'])if(opts[a]!==undefined)input[a]=opts[a]}
+  input.name=name;input.value=h3c.draft[name]??'';
+  input.oninput=()=>{h3c.draft[name]=input.value};
+  wrap.append(input);parent.append(wrap);return input;
+}
+function h3cSchedule(){
+  h3cStop();
+  if(!h3c.job||['succeeded','failed','needs_reconciliation'].includes(h3c.job.state))return;
+  h3c.timer=setTimeout(async()=>{
+    try{
+      h3c.job=await h3cApi('/jobs/'+encodeURIComponent(h3c.job.id));
+      if(h3c.project?.id)h3c.project=await h3cApi('/projects/'+encodeURIComponent(h3c.project.id));
+      if(mode==='tools'&&toolsTool()==='continuity')draw();
+      h3cSchedule();
+    }catch(err){if(mode==='tools')message(err.message||String(err))}
+  },1500);
+}
+async function h3cRefresh(){
+  h3c.caps=await h3cApi('/capabilities');
+  const data=await h3cApi('/projects?limit=50');
+  h3c.projects=Array.isArray(data?.projects)?data.projects:[];
+  if(h3c.project?.id){
+    h3c.project=await h3cApi('/projects/'+encodeURIComponent(h3c.project.id));
+    h3c.job=null;
+    if(h3c.project.active_job){
+      try{h3c.job=await h3cApi('/jobs/'+encodeURIComponent(h3c.project.active_job))}catch{h3c.job=null}
+    }
+  }
+  return h3c;
+}
+async function h3cCreate(){
+  const profile=h3cReadyProfile();
+  if(!profile?.ready)throw Error('준비된 Continuity 렌더 프로필이 없습니다.');
+  const prompt=(h3c.draft.prompt||'').trim();
+  if(!prompt)throw Error('첫 클립 프롬프트를 입력하세요.');
+  const name=(h3c.draft.name||'').trim()||('Mobile Continuity '+new Date().toLocaleString('ko-KR'));
+  const frames=Number(h3c.draft.frames)||39;
+  message('Continuity 프로젝트 만드는 중…');
+  h3c.project=await h3cApi('/projects',{method:'POST',key:h3cId(),body:{
+    name,profile:profile.id,settings:{...H3C_SETTINGS},
+    timeline:{version:1,boxes:[{id:'opening',frames,prompt,seed:Math.floor(Math.random()*1e9)}]},
+    consumer:{production_id:'frame-studio-mobile'},
+  }});
+  h3c.draft.name='';h3c.draft.prompt='';
+  await h3cRefresh();
+  message('프로젝트 «'+h3c.project.name+'» 을(를) 만들었습니다.');
+  draw();
+}
+async function h3cAddClip(){
+  if(!h3c.project)throw Error('프로젝트를 먼저 선택하세요.');
+  const prompt=(h3c.draft.clipPrompt||'').trim();
+  if(!prompt)throw Error('추가 클립 프롬프트를 입력하세요.');
+  const boxes=[...(h3c.project.timeline?.boxes||[])];
+  const next={id:h3cBoxId(boxes.length),frames:Number(h3c.draft.clipFrames)||39,prompt,seed:Math.floor(Math.random()*1e9)};
+  if(h3c.draft.cut)next.cut=true;
+  boxes.push(next);
+  message('클립 추가 중…');
+  h3c.project=await h3cApi('/projects/'+encodeURIComponent(h3c.project.id),{method:'PUT',body:{
+    expected_revision:h3c.project.revision,timeline:{version:1,boxes},settings:h3c.project.settings||H3C_SETTINGS}});
+  h3c.draft.clipPrompt='';
+  message('클립 «'+next.id+'» 을(를) 추가했습니다.');
+  draw();
+}
+async function h3cRender(selection){
+  if(!h3c.project)throw Error('프로젝트를 먼저 선택하세요.');
+  message('렌더 계획 작성 중…');
+  const plan=await h3cApi('/projects/'+encodeURIComponent(h3c.project.id)+'/plan',{
+    method:'POST',body:{expected_revision:h3c.project.revision,selection}});
+  const units=(plan.units||[]).filter(u=>u.action==='render');
+  if(!units.length){message('렌더할 단위가 없습니다.');return}
+  message('렌더 시작 · '+units.length+'단위…');
+  h3c.job=await h3cApi('/projects/'+encodeURIComponent(h3c.project.id)+'/jobs',{
+    method:'POST',key:h3cId(),
+    body:{expected_revision:h3c.project.revision,selection,plan_sha256:plan.plan_sha256}});
+  h3cSchedule();draw();
+}
+async function h3cRenderNext(){
+  if(!h3c.project)throw Error('프로젝트를 먼저 선택하세요.');
+  const plan=await h3cApi('/projects/'+encodeURIComponent(h3c.project.id)+'/plan',{
+    method:'POST',body:{expected_revision:h3c.project.revision,selection:{kind:'all'}}});
+  const next=(plan.units||[]).find(u=>u.action==='render'&&u.kind==='box');
+  if(!next?.box_id){message('다음에 렌더할 클립이 없습니다.');return}
+  await h3cRender({kind:'boxes',ids:[next.box_id]});
+}
+function drawContinuityTools(p){
+  const profile=h3cReadyProfile();
+  const status=el('section',undefined,'project-panel');
+  status.append(el('strong','Continuity 연결'));
+  status.append(el('p',
+    (h3c.caps?'API ok':'API …')+' · 렌더 '+(h3c.caps?.readiness?.render?'가능':'불가')
+    +(profile?(' · '+profile.id+(profile.ready?' ready':' not-ready')):''),'hint'));
+  status.append(button('상태 새로고침',async()=>{await h3cRefresh();message('Continuity 상태를 갱신했습니다.');draw();h3cSchedule()}));
+  p.append(status);
+  if(!h3c.caps){
+    p.append(el('p','Continuity(`/h3c/api/v1`) 상태를 불러오는 중…','hint'));
+    return;
+  }
+  if(h3c.project){
+    p.append(el('h3',h3c.project.name||h3c.project.id));
+    p.append(el('p','rev '+h3c.project.revision+' · '+(h3c.project.profile||'')+' · '+(h3c.project.sequence||''),'hint'));
+    const boxes=h3c.project.timeline?.boxes||[];
+    if(!boxes.length)p.append(el('p','클립이 없습니다.','hint'));
+    else{
+      const list=el('div',undefined,'list');
+      boxes.forEach((box,idx)=>{
+        const row=button((idx+1)+'. '+box.id+(box.cut?' · CUT':' · CONTINUE')+'\n'+(box.frames||'?')+'f · '+(box.prompt||'').slice(0,120),()=>{});
+        row.disabled=true;list.append(row);
+      });
+      p.append(list);
+    }
+    p.append(el('h3','클립 추가'));
+    h3cField(p,'clipPrompt','클립 프롬프트','area',{placeholder:'이어질 행동 또는 새 컷 장면'});
+    h3cField(p,'clipFrames','클립 길이','select',{items:H3C_FRAMES});
+    const cutLabel=el('label',undefined,'writer-option'),cut=el('input');cut.type='checkbox';cut.checked=!!h3c.draft.cut;
+    cut.onchange=()=>{h3c.draft.cut=cut.checked};cutLabel.append(cut,el('span','컷 전환 (Continue 아님)'));p.append(cutLabel);
+    p.append(button('클립 추가',h3cAddClip));
+    const actions=el('div',undefined,'actions');
+    actions.append(
+      button('다음 클립 렌더',h3cRenderNext),
+      button('남은 클립 전부 렌더',()=>h3cRender({kind:'all'})),
+      button('프로젝트 목록으로',async()=>{h3cStop();h3c.project=null;h3c.job=null;await h3cRefresh();draw()}),
+    );
+    p.append(actions);
+    if(h3c.job){
+      p.append(el('h3','작업'));
+      const progress=h3c.job.progress?((h3c.job.progress.completed??0)+' / '+(h3c.job.progress.total??'?')+(h3c.job.progress.current?' · '+h3c.job.progress.current:'')):'';
+      p.append(el('p',h3c.job.state+(progress?' · '+progress:''),'hint'));
+      if(h3c.job.error?.message)p.append(el('p',h3c.job.error.message,'failure-reason'));
+      if(['accepted','queued','running'].includes(h3c.job.state)){
+        p.append(button('작업 취소',async()=>{
+          h3c.job=await h3cApi('/jobs/'+encodeURIComponent(h3c.job.id)+'/cancel',{method:'POST',body:{}});
+          message('취소를 요청했습니다.');draw();h3cSchedule();
+        }));
+      }
+      for(const art of h3c.job.artifacts||[]){
+        const box=el('article',undefined,'asset');
+        box.append(el('strong',(art.kind||'artifact')+(art.unit_id?' · '+art.unit_id:'')+(art.frames?' · '+art.frames+'f':'')));
+        if(art.download_url){
+          const video=el('video');video.controls=true;video.playsInline=true;video.src=art.download_url;video.className='preview';
+          box.append(video);
+          const link=el('a','내려받기');link.href=art.download_url;link.className='download';box.append(link);
+        }
+        p.append(box);
+      }
+    }
+    p.append(el('p','데스크톱 Open Studio(캔버스 H3 Timeline)와 같은 Continuity 저장소를 공유합니다.','hint'));
+    return;
+  }
+  p.append(el('h3','프로젝트'));
+  if(!h3c.projects.length)p.append(el('p','아직 Continuity 프로젝트가 없습니다.','hint'));
+  else{
+    const list=el('div',undefined,'list');
+    for(const item of h3c.projects){
+      const b=button((item.name||item.id)+'\n'+(item.profile||'')+' · rev '+(item.revision??'?'),async()=>{
+        message('프로젝트 여는 중…');
+        h3c.project=await h3cApi('/projects/'+encodeURIComponent(item.id));
+        h3c.job=null;
+        if(h3c.project.active_job){
+          try{h3c.job=await h3cApi('/jobs/'+encodeURIComponent(h3c.project.active_job))}catch{h3c.job=null}
+        }
+        message('«'+(h3c.project.name||h3c.project.id)+'» · rev '+h3c.project.revision);
+        draw();h3cSchedule();
+      });
+      list.append(b);
+    }
+    p.append(list);
+  }
+  p.append(el('h3','새 타임라인'));
+  h3cField(p,'name','프로젝트 이름','text',{placeholder:'예: 지하철 이어가기'});
+  h3cField(p,'prompt','첫 클립 프롬프트','area',{required:true,placeholder:'누가 무엇을 하는지 영어로 적으세요.'});
+  h3cField(p,'frames','첫 클립 길이','select',{items:H3C_FRAMES});
+  p.append(button('프로젝트 만들기',h3cCreate));
+  p.append(el('p','기본 프로필 · '+H3C_PROFILE+' · 1024×576 · context 22','hint'));
+}
 function imageH3PictureNotes(d){
   const notes=[];
   if(d.sheet)notes.push('<Picture 1> = 캐릭터 시트 · '+(d.sheetSelectedFile?.label||d.sheet.split('/').pop()));
@@ -1574,22 +1806,33 @@ function draw(){
   }
   if(k==='extend'){media(p,'video','이어갈 원본 영상','video');continuationReferences(p,d);if(d.restore==='2')media(p,'manual','첫 프레임 PNG','image')}
   if(k==='tools'){
-    projectControls(p);
-    p.append(el('p','Face Fix · 완성된 H3 클립의 작은·먼 얼굴을 다시 그려 붙입니다. 얼굴 사진 또는 캐릭터 시트가 필요합니다.','hint'));
-    media(p,'video','고칠 영상','video');
-    media(p,'sheet','얼굴 / 캐릭터 시트','image',1);
-    const count=imageRefCount(d,REF_MAX.tools);
-    for(let picture=2;picture<=count;picture++){
-      const key=imageRefKey(picture-1);
-      media(p,key,'추가 얼굴 / 시트 '+picture,'image',picture);
+    applyToolsChrome();
+    toolsToolToggle(p);
+    if(toolsTool()==='continuity'){
+      p.append(el('p','Continuity Timeline · 프로젝트·클립·렌더. 데스크톱 Open Studio와 같은 `/h3c` 저장소를 씁니다.','hint'));
+      drawContinuityTools(p);
+      if(!h3c.caps){
+        h3cRefresh().then(()=>{if(mode==='tools'&&toolsTool()==='continuity'){message('Continuity API 연결됨');draw();h3cSchedule()}})
+          .catch(err=>{if(mode==='tools')message(err.message||String(err))});
+      }
+    }else{
+      projectControls(p);
+      p.append(el('p','Face Fix · 완성된 H3 클립의 작은·먼 얼굴을 다시 그려 붙입니다. 얼굴 사진 또는 캐릭터 시트가 필요합니다.','hint'));
+      media(p,'video','고칠 영상','video');
+      media(p,'sheet','얼굴 / 캐릭터 시트','image',1);
+      const count=imageRefCount(d,REF_MAX.tools);
+      for(let picture=2;picture<=count;picture++){
+        const key=imageRefKey(picture-1);
+        media(p,key,'추가 얼굴 / 시트 '+picture,'image',picture);
+      }
+      refSlotBar(p,'tools',{min:1,max:REF_MAX.tools,label:'얼굴·시트 칸'});
+      const a=adv(p);
+      select(a,'faceSelect','추적할 얼굴',[['largest_face','가장 큰 얼굴'],['smallest_face','가장 작은 얼굴'],['left_most','왼쪽'],['right_most','오른쪽']]);
+      num(a,'faceIndex','얼굴 번호 · 0부터',0,8,1);
+      select(a,'identityTrack','얼굴 정체성 추적',[['on','켬 · 시트와 맞춤'],['off','끔 · 크기만']]);
+      num(a,'frameCap','프레임 제한 · 0=전체',0,300,1);
+      a.append(el('p','여러 명이면 한 번에 한 사람만 고칩니다. 얼굴 번호·추가 시트를 바꾼 뒤 결과를 다시 넣으세요.','hint'));
     }
-    refSlotBar(p,'tools',{min:1,max:REF_MAX.tools,label:'얼굴·시트 칸'});
-    const a=adv(p);
-    select(a,'faceSelect','추적할 얼굴',[['largest_face','가장 큰 얼굴'],['smallest_face','가장 작은 얼굴'],['left_most','왼쪽'],['right_most','오른쪽']]);
-    num(a,'faceIndex','얼굴 번호 · 0부터',0,8,1);
-    select(a,'identityTrack','얼굴 정체성 추적',[['on','켬 · 시트와 맞춤'],['off','끔 · 크기만']]);
-    num(a,'frameCap','프레임 제한 · 0=전체',0,300,1);
-    a.append(el('p','여러 명이면 한 번에 한 사람만 고칩니다. 얼굴 번호·추가 시트를 바꾼 뒤 결과를 다시 넣으세요.','hint'));
   }
   if(k==='writer'){
     d.engine=['gemma4_image','qwen_image'].includes(d.engine)?d.engine:'h3_video';
