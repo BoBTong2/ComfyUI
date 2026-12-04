@@ -1,0 +1,24 @@
+{
+  "checks": {
+    "writer_prefers_job_start": true,
+    "writer_video_start_branch": true,
+    "writer_hint_video_start": true,
+    "graph_lock_node": true,
+    "graph_lock_wires_create": true,
+    "direct_opening_lock": true,
+    "direct_soft_roles_only": true,
+    "direct_lock_class": true,
+    "direct_stretch": true,
+    "soft_refs_exclude_first": true
+  },
+  "live": {
+    "system_stats": 200,
+    "served_status": 200,
+    "served_writer_prefer": true,
+    "served_lock_node": true,
+    "lock_node_registered": true,
+    "pov_node": 200,
+    "system_stats_after": 200
+  },
+  "ok": true
+}

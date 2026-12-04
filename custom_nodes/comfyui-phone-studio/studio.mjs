@@ -1859,7 +1859,10 @@ function draw(){
     check.onchange=()=>{setDraft('queueWriter',check.checked,k);draw();p.querySelector('[name=queueWriter]')?.focus({preventScroll:true})};
     if(check.checked){
       const w=drafts.writer||defaults('writer');
-      const source=w.wmode==='T2VA'?'텍스트':w.image?'Writer 이미지 · '+(w.imageSelectedFile?.label||w.image.split('/').pop()):
+      const videoStart=k==='video'&&d.branch==='ref'
+        ?((d.frameUse||'first')==='last'?(d.last||d.image):d.image):'';
+      const source=videoStart?'이 영상의 시작 이미지 · '+(d.imageSelectedFile?.label||d.lastSelectedFile?.label||videoStart.split('/').pop()):
+        w.wmode==='T2VA'?'텍스트':w.image?'Writer 이미지 · '+(w.imageSelectedFile?.label||w.image.split('/').pop()):
         w.wmode==='I2VA'?'이 영상의 시작 이미지':'Writer에서 참조 이미지 선택 필요';
       const hint=el('p','예약 순서가 되면 Writer가 작성합니다. '+source+' · Thinking '+(w.thinking==='on'?'켬':'끔'),'hint');
       hint.id='writer-queue-help';check.setAttribute('aria-describedby',hint.id);p.append(hint);
@@ -2140,6 +2143,13 @@ function graphFor(k,d){
     n(4).person=personOn;n(4).person_image=personOn?personFile:emptyImage;
     const bgOn=ref&&!pov&&!!d.background;
     n(4).background=bgOn;n(4).background_image=bgOn?d.background:emptyImage;
+    // Pixel-lock decoded frame 0 to the attached start image (I2V). Sheet stays identity-only.
+    if(useFirst&&firstFile&&firstFile!==emptyImage&&g[26]&&g[28]){
+      g['90']={class_type:'LoadImage',inputs:{image:firstFile},_meta:{title:'시작 프레임 원본'}};
+      g['91']={class_type:'H3LockFirstFrame',inputs:{images:['26',0],first_frame:['90',0],lock:true},
+        _meta:{title:'첫 프레임 픽셀 고정'}};
+      n(28).images=['91',0];
+    }
   }else{
     n(1).file=need(d.video,'원본 영상');n(2).value=d.prompt;n(22).value=+d.speed;n(32).noise_seed=+d.seed;n(20).length=+d.length;n(48).value=+d.restore;
     // Prefer an attached sheet file; AUTO/redraw/new only when no attach (may generate).
@@ -2192,14 +2202,23 @@ async function attachQueuedWriter(graph,k,d){
   if(!w.model)throw Error('사용 가능한 Writer 모델이 없습니다.');
   const id=String(Math.max(...Object.keys(graph).map(Number))+1);
   const format=await writerFormat(k,d),promptNode=k==='video'?'1':'2';
-  const inputs={brief:[promptNode,0],model_id:w.model,mode:w.wmode,thinking:w.thinking==='on',
-    auto_vram:w.autoVram!=='off',aspect_ratio:format.ratio,duration_seconds:format.seconds,...filmingInputs(d)};
-  if(w.wmode!=='T2VA'){
-    let image=w.image;
-    if(!image&&w.wmode==='I2VA'){
-      if(k==='extend')image=d.restore==='2'?d.manual:(await post('/mobile/continuation-frame',{video:d.video})).name;
-      else if(d.branch==='ref')image=d.image;
+  // Prefer the job's attached start/end frame over a stale Writer-tab image.
+  let mode=w.wmode,image='';
+  if(k==='video'&&d.branch==='ref'){
+    const frameUse=d.frameUse||'first';
+    image=(frameUse==='last'?(d.last||d.image):d.image)||'';
+    if(image&&mode==='T2VA')mode='I2VA';
+  }else if(k==='extend'){
+    image=(d.restore==='2'&&d.manual)?d.manual:'';
+    if(!image&&d.video){
+      try{image=(await post('/mobile/continuation-frame',{video:d.video})).name||''}catch{image=''}
     }
+    if(image&&mode==='T2VA')mode='I2VA';
+  }
+  if(!image)image=w.image||'';
+  const inputs={brief:[promptNode,0],model_id:w.model,mode,thinking:w.thinking==='on',
+    auto_vram:w.autoVram!=='off',aspect_ratio:format.ratio,duration_seconds:format.seconds,...filmingInputs(d)};
+  if(mode!=='T2VA'){
     if(!image)throw Error('Writer 탭에서 프롬프트에 사용할 이미지를 선택하세요.');
     const imageId=String(Number(id)+1);
     graph[imageId]={class_type:'LoadImage',inputs:{image}};inputs.image=[imageId,0];

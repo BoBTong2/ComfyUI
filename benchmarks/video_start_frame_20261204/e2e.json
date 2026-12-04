@@ -1,0 +1,32 @@
+{
+  "prompt_id": "920ecccc-858b-4327-9608-319abfe57012",
+  "status": "success",
+  "completed": true,
+  "elapsed_s": 82.2,
+  "video": {
+    "filename": "clip_00001_.mp4",
+    "subfolder": "FrameStudio\\Projects\\startframe-verify-2026-12-04",
+    "type": "output",
+    "metadata": {
+      "kind": "video",
+      "width": 384,
+      "height": 672,
+      "duration": 5.165,
+      "fps": 24.007744433688288,
+      "frame_count": 124
+    }
+  },
+  "node4": {
+    "image": "phone_c2ef15c8d34b4909dd6ddcf442ea5587bd5996b7478f731fca34d7150106dbb9.png",
+    "first_frame": true,
+    "person": true,
+    "person_image": "phone_fe01aa93aaa825e25843f6a643ffefaf8f1ff8361a38b665995b64e67229e0db.png",
+    "seconds": 5.0
+  },
+  "lock_wired": true,
+  "mse_start_vs_after": 9.44,
+  "mae_start_vs_after": 2.21,
+  "before_mse_start_vs_old_frame0": 10277.39,
+  "pixel_lock_ok": true,
+  "vid_path": "c:\\Users\\bbs68\\.cursor\\Projects\\Z-Image\\ComfyUI\\output\\FrameStudio\\Projects\\startframe-verify-2026-12-04\\clip_00001_.mp4"
+}
