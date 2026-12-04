@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import time
 from pathlib import Path
 from uuid import uuid4
@@ -183,4 +184,34 @@ def register(routes):
             "active": pid,
             "project": public_project(match, pid),
             "projects": [public_project(p, pid) for p in state["projects"]],
+        })
+
+    @routes.post("/mobile/projects/delete")
+    async def delete_project(request):
+        body = await request.json()
+        pid = str((body or {}).get("id") or "").strip()
+        if not pid or "/" in pid or "\\" in pid or ".." in pid:
+            fail(web.HTTPBadRequest, "삭제할 프로젝트를 선택하세요.")
+        state = load_state()
+        match = next((p for p in state["projects"] if p["id"] == pid), None)
+        if not match:
+            fail(web.HTTPNotFound, "프로젝트를 찾을 수 없습니다.")
+        root = projects_root().resolve()
+        folder = project_dir(pid).resolve()
+        try:
+            folder.relative_to(root)
+        except ValueError:
+            fail(web.HTTPBadRequest, "프로젝트 폴더 경로가 올바르지 않습니다.")
+        if folder != root and folder.is_dir():
+            shutil.rmtree(folder)
+        state["projects"] = [p for p in state["projects"] if p["id"] != pid]
+        if state.get("active") == pid:
+            state["active"] = state["projects"][0]["id"] if state["projects"] else None
+        save_state(state)
+        active = state.get("active")
+        return web.json_response({
+            "ok": True,
+            "deleted": pid,
+            "active": active,
+            "projects": [public_project(p, active) for p in state["projects"]],
         })

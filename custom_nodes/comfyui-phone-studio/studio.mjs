@@ -63,9 +63,22 @@ function projectControls(parent){
   createRow.append(nameInput,create);box.append(createRow);
   if(activeProject){
     const actions=el('div',undefined,'actions');
+    const del=button('프로젝트 삭제',async()=>{
+      const name=activeProject.name,id=activeProject.id;
+      if(!window.confirm('프로젝트 «'+name+'» 과(와) 폴더 안 결과 파일을 삭제할까요?'))return;
+      del.disabled=true;
+      try{
+        await post('/mobile/projects/delete',{id});
+        await refreshProjects();
+        if(mode==='tools')draw();
+        message('프로젝트 «'+name+'» 을(를) 삭제했습니다.');
+      }catch(err){message(err.message||String(err));del.disabled=false}
+    });
+    del.style.color='var(--danger)';
     actions.append(
       button('프로젝트 사진',()=>library(null,'image','프로젝트 사진',true,{projectRoot:'project:'+activeProject.id})),
       button('프로젝트 영상',()=>library(null,'video','프로젝트 영상',true,{projectRoot:'project:'+activeProject.id})),
+      del,
     );
     box.append(actions);
     box.append(el('p','저장 위치 · output/'+(activeProject.path||('FrameStudio/Projects/'+activeProject.id)),'hint'));
@@ -271,10 +284,9 @@ const post=(p,b)=>api(p,{method:'POST',headers:{'Content-Type':'application/json
 const view=(name,type='input')=>{const parts=name.replaceAll('\\','/').split('/');const filename=parts.pop();return '/view?'+new URLSearchParams({filename,subfolder:parts.join('/'),type})};
 const presets=['캐릭터 시트 · 얼굴 / 전신 앞 / 전신 뒤','시트 참조 · 다른 장면/행동','1인칭 POV · 촬영자 눈높이','아이폰 핸드헬드 · 일상 사진','없음 · 원작 방식'];
 const presetShort=['캐릭터 시트','시트→장면','1인칭 POV','아이폰 핸드헬드','없음'];
-// H3 photo presets omit Krea's sheet-*generation* option (presets[0]); that label was previously
-// reused as identity-keep (`sheet`) which is removed — keep 시트→장면 and later options only.
-const h3PhotoPresets=presets.slice(1);
-const h3PhotoShort=presetShort.slice(1);
+// H3 uses the same photo-preset list as Krea, including sheet generation (presets[0]).
+const h3PhotoPresets=presets;
+const h3PhotoShort=presetShort;
 const H3_PHOTO_PRESET_WRITER={
   [presets[1]]:'scene',
   [presets[2]]:'pov',
@@ -282,18 +294,48 @@ const H3_PHOTO_PRESET_WRITER={
   [presets[4]]:'none',
 };
 function normalizeH3PhotoPreset(d){
-  // Stored identity-keep photo preset (old presets[0]) → 시트→장면.
-  if(d?.preset===presets[0])return presets[1];
   return h3PhotoPresets.includes(d?.preset)?d.preset:presets[1];
 }
 function syncH3PhotoPreset(d){
   d.preset=normalizeH3PhotoPreset(d);
-  d.imagePreset=H3_PHOTO_PRESET_WRITER[d.preset]||'scene';
+  // Sheet generation is a Krea graph job, not a writer style preset.
+  d.imagePreset=d.preset===presets[0]?'none':(H3_PHOTO_PRESET_WRITER[d.preset]||'scene');
   return d;
 }
 function h3PhotoPresetPromptNote(d){
   syncH3PhotoPreset(d);
+  if(d.preset===presets[0])return '';
   return IMAGE_WRITER_PRESET_NOTES[d.imagePreset]||'';
+}
+function h3SheetJobDraft(d){
+  // Character-sheet generation shares Krea's sheet sampler/graph; keep H3 UI draft fields.
+  const job={
+    ...defaults('image'),
+    branch:'1',
+    preset:presets[0],
+    prompt:(d.prompt||'').trim(),
+    fixedConditions:'',
+    image:need(d.sheet||d.image,'참조 사진'),
+    imageSelectedFile:d.sheetSelectedFile||d.imageSelectedFile,
+    refCount:'1',
+    imageSheetMethod:d.imageSheetMethod||'한 장으로 생성',
+    imageSheetQuality:d.imageSheetQuality||'20스텝',
+    canvasRatio:d.canvasRatio||'9:16 (Portrait)',
+    megapixels:d.megapixels??1.5,
+    seed:d.seed,
+    seedPolicy:d.seedPolicy||'random',
+    writerBackend:normalizeWriterBackend(d),
+    writingStyle:d.writingStyle==='enriched'?'enriched':'faithful',
+    imagePreset:'none',
+    queueWriter:false,
+  };
+  filledH3ExtraRefs(d).forEach((ref,idx)=>{
+    const key=imageRefKey(idx+2);
+    job[key]=ref.file;
+    if(d[ref.key+'SelectedFile'])job[key+'SelectedFile']=d[ref.key+'SelectedFile'];
+    job.refCount=String(idx+2);
+  });
+  return job;
 }
 const emptyImage='(이미지 선택 안 함)';
 const noDirection='적용 없음';
@@ -368,6 +410,7 @@ function defaults(k){
     seed:n(7).seed,unet:n(1).unet_name,imageSheetMethod:n(64).sheet_method||'한 장으로 생성',imageSheetQuality:n(7).sheet_quality||'20스텝',...imageSamplingDefaults()};
   if(k==='image_h3')return {prompt:'',sheet:'',refCount:'1',image:'',branch:'ref',canvasRatio:'9:16 (Portrait)',megapixels:1.5,
     preset:presets[1],queueWriter:false,writerBackend:'gemma4',writingStyle:'faithful',imagePreset:'scene',autoVram:'on',
+    imageSheetMethod:'한 장으로 생성',imageSheetQuality:'20스텝',
     seed:n(7).seed,seedPolicy:'random',steps:n(7).steps,cfg:n(7).cfg,sampler:n(7).sampler_name,scheduler:n(7).scheduler,denoise:n(7).denoise,
     unet:n(1).unet_name,weightDtype:n(1).weight_dtype,clipName:n(2).clip_name,vaeName:n(3).vae_name,useVaeRef:true};
   if(k==='edit'){
@@ -642,6 +685,7 @@ async function openMode(k,{imageEngine}={}){
     const configKey=k==='edit'?editConfigKey():k==='tools'?toolsConfigKey():k;
     if(k!=='writer'&&!configs[configKey])configs[configKey]=await api('/mobile/config/'+configKey);
     if(k==='tools')configs.tools=configs[configKey];
+    if(k==='image_h3'&&!configs.image)configs.image=await api('/mobile/config/image');
     if(k==='edit'&&!configs.edit)configs.edit=await api('/mobile/config/edit');
     try{await refreshProjects()}catch{/* Project list is optional for other tabs. */}
     if(isImageMode(k)&&!imageRatios){
@@ -1122,36 +1166,50 @@ function imageH3PictureNotes(d){
 function imageH3Controls(p,d){
   d.branch=d.branch==='text'?'text':'ref';
   syncH3PhotoPreset(d);
+  const sheetGen=d.preset===presets[0];
+  if(sheetGen&&d.branch==='text'){d.branch='ref';setDraft('branch','ref','image_h3')}
   segment(p,'branch',[['text','글로 장면 묘사'],['ref','시트·참조로 생성']]);
   if(d.branch==='text'){
     p.append(el('p','참조 이미지 없이 텍스트만으로 H3 이미지를 생성합니다(Krea 「글로 장면 묘사」와 같은 경로). 해상도는 아래 비율·메가픽셀을 씁니다.','hint'));
     // Sheet→scene needs a sheet; nudge text mode toward none/pov/iphone.
     if(d.preset===presets[1]){d.preset=presets[4];syncH3PhotoPreset(d);setDraft('preset',d.preset,'image_h3');setDraft('imagePreset',d.imagePreset,'image_h3')}
+    if(d.preset===presets[0]){d.preset=presets[4];syncH3PhotoPreset(d);setDraft('preset',d.preset,'image_h3');setDraft('imagePreset',d.imagePreset,'image_h3')}
   }else{
-    media(p,'sheet','캐릭터 시트 · Picture 1','image');
-    p.append(el('p','시트를 MiniMaxH3ImageConditioning의 <Picture 1>로 넣습니다. 얼굴 클로즈업·전신 앞·뒤를 읽고 시트 배치는 버립니다. 텍스트 인코더는 16GB VRAM 보호를 위해 CPU에서 실행합니다.','hint'));
+    media(p,'sheet',sheetGen?'참조 사진 · 시트 생성용':'캐릭터 시트 · Picture 1','image');
+    p.append(el('p',sheetGen
+      ?'Krea와 같은 캐릭터 시트 생성입니다. 참조 사진의 얼굴/전신을 읽고 얼굴·전신 앞·뒤 시트를 만듭니다(Krea 시트 그래프).'
+      :'시트를 MiniMaxH3ImageConditioning의 <Picture 1>로 넣습니다. 얼굴 클로즈업·전신 앞·뒤를 읽고 시트 배치는 버립니다. 텍스트 인코더는 16GB VRAM 보호를 위해 CPU에서 실행합니다.','hint'));
     const max=refMaxFor('image_h3'),count=imageRefCount(d,max);
     refSlotBar(p,'image_h3',{min:1,max,label:'참조 칸'});
-    for(let i=2;i<=count;i++)media(p,imageRefKey(i-1),'참조 '+i+' · Picture 후보','image',i);
-    p.append(el('p','「참조 칸 추가」로 최대 '+max+'장(시트 포함)까지 늘립니다. 비운 칸은 빼고, 채운 순서대로 <Picture 2>…에 붙습니다.','hint'));
+    for(let i=2;i<=count;i++)media(p,imageRefKey(i-1),'참조 '+i+(sheetGen?'':' · Picture 후보'),'image',i);
+    if(!sheetGen)p.append(el('p','「참조 칸 추가」로 최대 '+max+'장(시트 포함)까지 늘립니다. 비운 칸은 빼고, 채운 순서대로 <Picture 2>…에 붙습니다.','hint'));
   }
   select(p,'preset','사진 프리셋',h3PhotoPresets.map((v,i)=>[v,h3PhotoShort[i]]),true);
+  if(d.preset===presets[0]){
+    select(p,'imageSheetMethod','시트 생성 방식',['한 장으로 생성','세 시점 따로 생성'],true);
+    select(p,'imageSheetQuality','캐릭터 시트 생성 품질',['20스텝','20+12스텝'],true);
+    p.append(el('p',sheetFramingHint(d.imageSheetMethod||'한 장으로 생성'),'hint'));
+    p.append(el('p','이 프리셋은 Krea 시트 생성 경로로 새 캐릭터 시트를 그립니다. 생성 후 H3 장면 프리셋에서 시트로 쓰세요.','hint'));
+  }
   if(d.branch==='ref'&&d.preset===presets[1])p.append(el('p','시트 PNG를 Picture 1에 넣고, 장면 설명에 새 행동·배경을 적으세요. 시트 배치는 버리고 한 장짜리 장면으로 그립니다.','hint'));
   if(d.preset===presets[2])p.append(el('p','촬영자 눈높이 1인칭. 손·팔·전방만 묘사하고 촬영자 얼굴/전신은 넣지 마세요.','hint'));
   if(d.preset===presets[3])p.append(el('p','아이폰 핸드헬드 일상 스냅. 온카메라 플래시·딱딱한 그림자·살짝 과노출을 허용합니다.','hint'));
-  if(d.branch==='text'&&d.preset===presets[1])
+  if(d.branch==='text'&&(d.preset===presets[0]||d.preset===presets[1]))
     p.append(el('p','텍스트 전용에서는 시트 프리셋 대신 「없음」·POV·아이폰을 쓰세요.','hint'));
-  field(p,'prompt','장면 설명','area',{required:true,placeholder:d.branch==='text'
+  field(p,'prompt',sheetGen?'장면 설명 · 선택':'장면 설명','area',{required:!sheetGen,placeholder:sheetGen
+    ?'비워도 됩니다. 있으면 시트 분위기 힌트로만 씁니다.'
+    :(d.branch==='text'
     ?'누가 무엇을 하는지 글로만 적으세요.'
-    :(d.preset===presets[2]?'앞에서 보이는 장면과 손·동작을 적으세요.':'누가 무엇을 하는지. 작성기를 켜면 사진 프리셋·첨부 참조를 반영해 영문으로 정리합니다.')});
-  if(d.branch==='ref'&&!d.prompt)d.prompt=H3_SHEET_PROMPT;
-  if(d.branch==='text'&&d.prompt===H3_SHEET_PROMPT){d.prompt='';setDraft('prompt','','image_h3')}
-  canvasControls(p,d,{grid:32});
+    :(d.preset===presets[2]?'앞에서 보이는 장면과 손·동작을 적으세요.':'누가 무엇을 하는지. 작성기를 켜면 사진 프리셋·첨부 참조를 반영해 영문으로 정리합니다.'))});
+  if(d.branch==='ref'&&!sheetGen&&!d.prompt)d.prompt=H3_SHEET_PROMPT;
+  if((d.branch==='text'||sheetGen)&&d.prompt===H3_SHEET_PROMPT){d.prompt='';setDraft('prompt','','image_h3')}
+  canvasControls(p,d,{grid:sheetGen?8:32,sheetHint:sheetGen});
   const writer=el('label',undefined,'writer-option'),writerOn=el('input');
-  writerOn.type='checkbox';writerOn.name='queueWriter';writerOn.checked=!!d.queueWriter;
-  writer.append(writerOn,el('span','프롬프트 작성 후 생성'));p.append(writer);
+  writerOn.type='checkbox';writerOn.name='queueWriter';writerOn.checked=!!d.queueWriter&&!sheetGen;
+  writerOn.disabled=sheetGen;
+  writer.append(writerOn,el('span',sheetGen?'시트 생성은 작성기 없이 바로 생성':'프롬프트 작성 후 생성'));p.append(writer);
   writerOn.onchange=()=>{setDraft('queueWriter',writerOn.checked,'image_h3');draw();p.querySelector('[name=queueWriter]')?.focus({preventScroll:true})};
-  if(writerOn.checked){
+  if(writerOn.checked&&!sheetGen){
     d.autoVram??='on';
     syncH3PhotoPreset(d);
     // Photo preset is the UX source of truth — hide duplicate writer preset picker.
@@ -2099,6 +2157,13 @@ async function submitStudio(preview=false){
   }
   if(Array.from(filesPending).some(key=>key.startsWith(k+':')))return;
   if(k==='edit'&&!d.image){message('편집할 이미지를 선택하세요.');return}
+  if(k==='image_h3'&&d.preset===presets[0]){
+    if(!(d.sheet||d.image)){message('시트 생성용 참조 사진을 선택하세요.');return}
+    if(!configs.image){message('Krea 시트 그래프를 아직 불러오지 못했습니다. 이미지 탭을 한 번 연 뒤 다시 시도하세요.');return}
+    try{enqueueStudioJob('image',h3SheetJobDraft(d),preview)}
+    catch(err){message(err.message||String(err))}
+    return;
+  }
   if(k==='image_h3'&&d.branch!=='text'&&!d.sheet){message('캐릭터 시트를 선택하세요.');return}
   if(k==='image_h3'&&d.branch==='text'&&!d.prompt.trim()){message('장면 설명을 입력하세요.');return}
   if(k==='tools'){
