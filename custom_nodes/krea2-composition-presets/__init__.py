@@ -7,6 +7,9 @@ IPHONE = "아이폰 핸드헬드 · 일상 사진"
 NONE = "없음 · 원작 방식"
 SINGLE = "한 장으로 생성"
 SEPARATE = "세 시점 따로 생성"
+SHEET_ENGINE_KREA = "Krea 2"
+SHEET_ENGINE_QWEN = "Qwen 2.1"
+SHEET_ENGINES = (SHEET_ENGINE_KREA, SHEET_ENGINE_QWEN)
 SINGLE_LAYOUT = (
     "Landscape photographic model sheet on a pure white seamless studio backdrop. A large beauty headshot of the subject at the LEFT, a small "
     "standing full-length FRONT view in the MIDDLE with the entire head and face visible, and a full-length BACK view at the RIGHT. "
@@ -175,20 +178,31 @@ class KreaSheetKSampler:
             "sheet_quality": (["20스텝", "20+12스텝"], {"display_name": "캐릭터 시트 생성 품질",
                 "tooltip": "사진 프리셋이 캐릭터 시트일 때 적용합니다. 20+12는 1.5배 확대 후 디노이즈 0.15로 보정합니다."}),
         })
-        inputs["optional"] = {"clip": ("CLIP",), "reference": ("IMAGE",)}
+        inputs["optional"] = {
+            "clip": ("CLIP",),
+            "reference": ("IMAGE",),
+            "sheet_engine": (list(SHEET_ENGINES), {
+                "default": SHEET_ENGINE_KREA,
+                "display_name": "시트 생성 엔진",
+                "tooltip": "전신 앞/뒤 패널에 Krea 2 identity edit 또는 Qwen 2.1을 씁니다. 얼굴 초상은 항상 Qwen입니다.",
+            }),
+        }
         return inputs
 
     def sample(self, model, seed, steps, cfg, sampler_name, scheduler, positive, negative,
-               latent_image, layout, vae, sheet_quality, denoise=1.0, clip=None, reference=None):
+               latent_image, layout, vae, sheet_quality, denoise=1.0, clip=None, reference=None,
+               sheet_engine=SHEET_ENGINE_KREA):
         import nodes
         sampler = nodes.KSampler()
+        engine = sheet_engine if sheet_engine in SHEET_ENGINES else SHEET_ENGINE_KREA
         sheet_layout = layout.strip() in (SINGLE_LAYOUT, LAYOUTS[SHEET])
         # With a photo reference, always build the three-panel sheet via identity edit — text-only
         # SINGLE_LAYOUT was inventing a different face/outfit from the QwenVL paraphrase.
         if sheet_layout and reference is not None:
             if clip is None:
                 raise ValueError("캐릭터 시트의 세 시점을 그리려면 새로 저장된 Krea 2 워크플로우를 다시 열어 주세요.")
-            return self.sheet(model, clip, vae, positive, negative, latent_image, seed, sheet_quality, reference)
+            return self.sheet(model, clip, vae, positive, negative, latent_image, seed, sheet_quality,
+                              reference, engine)
         if layout.strip() == SINGLE_LAYOUT:
             def draw(source, count, strength):
                 return sampler.sample(model, seed, count, 1.0, "euler", "simple", positive, negative, source, strength)
@@ -204,7 +218,8 @@ class KreaSheetKSampler:
                                   positive, negative, latent_image, denoise)
         if clip is None:
             raise ValueError("캐릭터 시트의 세 시점을 그리려면 새로 저장된 Krea 2 워크플로우를 다시 열어 주세요.")
-        return self.sheet(model, clip, vae, positive, negative, latent_image, seed, sheet_quality, reference)
+        return self.sheet(model, clip, vae, positive, negative, latent_image, seed, sheet_quality,
+                          reference, engine)
 
     @staticmethod
     def whiten_studio(pixels):
@@ -369,15 +384,54 @@ class KreaSheetKSampler:
         return Image.fromarray(canvas)
 
     @staticmethod
-    def sheet(model, clip, vae, positive, negative, latent_image, seed, quality, reference=None):
+    def _load_qwen_stack():
+        import nodes
+        model = nodes.NODE_CLASS_MAPPINGS["DirectImageDiffusionLoader"]().load_model(
+            "qwen-image-2.1-UC-BF16.gguf", "default")[0]
+        clip = nodes.CLIPLoader().load_clip("qwen3vl_8b_int8_convrot.safetensors", "qwen_image")[0]
+        vae = nodes.VAELoader().load_vae("qwen_image_2.1_vae_bf16.safetensors")[0]
+        return model, clip, vae
+
+    @staticmethod
+    def _render_qwen(view_model, pos, neg, latent, view_vae, view_seed, denoise=1.0, detail=False):
+        """UC-BF16 turbo schedule used by open-eye portrait / continuation sheets."""
+        import nodes
+        import torch
+        from comfy_extras.nodes_custom_sampler import SamplerCustom
+        import comfy.samplers
+
+        sigmas = torch.tensor([1., .978453, .95418, .926626, .89508, .845148, .704534, .414568, 0.])
+        if denoise < 1.0:
+            keep = max(2, int(round(len(sigmas) * float(denoise))))
+            sigmas = sigmas[-keep:]
+        samples = SamplerCustom.execute(
+            view_model, True, view_seed, 1.0, pos, neg,
+            comfy.samplers.sampler_object("euler"), sigmas, latent).args[0]
+        pixels = nodes.VAEDecode().decode(view_vae, samples)[0][..., :3]
+        if not detail:
+            return pixels
+        enlarged, = nodes.ImageScaleBy().upscale(pixels, "lanczos", 1.5)
+        refine_latent, = nodes.VAEEncode().encode(view_vae, enlarged)
+        refine = SamplerCustom.execute(
+            view_model, True, view_seed, 1.0, pos, neg,
+            comfy.samplers.sampler_object("euler"),
+            torch.tensor([.414568, 0.]), refine_latent).args[0]
+        return nodes.VAEDecode().decode(view_vae, refine)[0][..., :3]
+
+    @staticmethod
+    def sheet(model, clip, vae, positive, negative, latent_image, seed, quality, reference=None,
+              sheet_engine=SHEET_ENGINE_KREA):
         from character_sheet_framing import NEUTRAL_EXPRESSION, match_body_views
         import nodes
+        import torch
         from PIL import Image, ImageOps
 
+        engine = sheet_engine if sheet_engine in SHEET_ENGINES else SHEET_ENGINE_KREA
         samples = latent_image["samples"]
         if samples.shape[0] > 1:
             results = [KreaSheetKSampler.sheet(model, clip, vae, positive, negative,
-                       {"samples": sample.unsqueeze(0)}, (seed + 3*i) % (2**64), quality, reference)[0]["samples"]
+                       {"samples": sample.unsqueeze(0)}, (seed + 3*i) % (2**64), quality, reference,
+                       engine)[0]["samples"]
                        for i, sample in enumerate(samples)]
             return ({"samples": torch.cat(results)},)
         h, w = [side * 8 for side in samples.shape[-2:]]
@@ -387,8 +441,12 @@ class KreaSheetKSampler:
         panel_w = max(64, (sheet_dims[0] // 3) // 16 * 16)
         panel_h = max(64, sheet_dims[1] // 16 * 16)
         body_dims = (max(512, panel_w), max(768, panel_h))
+        qwen_stack = None
 
-        def render(view_model, pos, neg, latent, view_seed, denoise=1.0):
+        def render(view_model, pos, neg, latent, view_seed, denoise=1.0, view_vae=None):
+            if view_vae is not None:
+                return KreaSheetKSampler._render_qwen(
+                    view_model, pos, neg, latent, view_vae, view_seed, denoise, detail)
             sampler = nodes.KSampler()
             def draw(source, steps, strength):
                 result, = sampler.sample(view_model, view_seed, steps, 1.0, "euler", "simple",
@@ -402,15 +460,24 @@ class KreaSheetKSampler:
             return pixels
 
         def edit(plan, offset, denoise=None):
+            nonlocal qwen_stack
             encoder = nodes.NODE_CLASS_MAPPINGS["StoryImageConditioning"]()
-            patched, pos, neg, latent, plan_denoise = encoder.encode(plan, "Krea 2 Turbo", model, clip, vae)
+            if engine == SHEET_ENGINE_QWEN:
+                if qwen_stack is None:
+                    qwen_stack = KreaSheetKSampler._load_qwen_stack()
+                q_model, q_clip, q_vae = qwen_stack
+                patched, pos, neg, latent, plan_denoise = encoder.encode(
+                    plan, "Qwen Image 2.1 Base", q_model, q_clip, q_vae)
+                return render(patched, pos, neg, latent, (seed + offset) % (2**64),
+                              denoise if denoise is not None else plan_denoise, view_vae=q_vae)
+            patched, pos, neg, latent, plan_denoise = encoder.encode(
+                plan, "Krea 2 Turbo", model, clip, vae)
             return render(patched, pos, neg, latent, (seed + offset) % (2**64),
                           denoise if denoise is not None else plan_denoise)
 
         identity = reference[..., :3] if reference is not None else None
         if identity is not None:
             import numpy as np
-            import torch
             # Separate panels: open-eye portrait + front body + back body, then one SaveImage sheet.
             # One-shot three-panel edit kept inventing mask-like faces and stiff mannequin poses.
             portrait_plan = nodes.NODE_CLASS_MAPPINGS["H3SheetPortraitPlan"]()
