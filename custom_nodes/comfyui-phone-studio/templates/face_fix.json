@@ -27,7 +27,7 @@
       "class_type": "UNETLoader",
       "inputs": {
         "weight_dtype": "default",
-        "unet_name": "Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors"
+        "unet_name": "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
       },
       "_meta": {
         "title": "H3 Singularity ref2va v2 int8"
@@ -116,7 +116,7 @@
           0
         ],
         "refined_crops": [
-          "187",
+          "183",
           0
         ],
         "transform": [
@@ -137,29 +137,6 @@
       },
       "_meta": {
         "title": "H3 Face Stitch (face only)"
-      }
-    },
-    "187": {
-      "class_type": "VOSR2Upscale",
-      "inputs": {
-        "model": [
-          "188",
-          0
-        ],
-        "image": [
-          "183",
-          0
-        ],
-        "vae_tile_overlap": 32,
-        "seed": 300831622214023,
-        "upscale": 1,
-        "vae_tile_size": 1024,
-        "tile_size": 512,
-        "color_alignment": "wavelet",
-        "tile_overlap": 32
-      },
-      "_meta": {
-        "title": "VOSR2 polish 1x"
       }
     },
     "163": {
@@ -197,22 +174,12 @@
         "title": "H3 Face Track Crop (768 crop per frame)"
       }
     },
-    "188": {
-      "class_type": "VOSR2ModelLoader",
-      "inputs": {
-        "dtype": "default",
-        "model": "VOSR2"
-      },
-      "_meta": {
-        "title": "VOSR2 (downloads 7 GB on first run)"
-      }
-    },
     "15": {
       "class_type": "CLIPLoader",
       "inputs": {
-        "clip_name": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "clip_name": "qwen3vl_32b_heretic_minimax_h3_nvfp4.safetensors",
         "type": "minimax",
-        "device": "default"
+        "device": "cpu"
       },
       "_meta": {
         "title": "CLIPLoader"
@@ -221,7 +188,7 @@
     "3": {
       "class_type": "VAELoader",
       "inputs": {
-        "vae_name": "minimax_h3_video_vae_int8_convrot.safetensors"
+        "vae_name": "minimax_h3_video_vae_fp16.safetensors"
       },
       "_meta": {
         "title": "VAELoader"
@@ -243,7 +210,7 @@
           "147",
           0
         ],
-        "lora_name": "pika_h3_flex_turbo_8step_hd_ref2va.safetensors",
+        "lora_name": "H3\\minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors",
         "strength_model": 1
       },
       "_meta": {
@@ -333,10 +300,6 @@
         "images": [
           "191",
           0
-        ],
-        "audio": [
-          "260",
-          2
         ],
         "save_output": true,
         "filename_prefix": "H3_FaceFix",

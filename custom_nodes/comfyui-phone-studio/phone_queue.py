@@ -34,6 +34,8 @@ def describe(item):
     types = {node.get("class_type") for node in graph.values()}
     if str(extra.get("phone_studio_notice_mode") or "") == "sheet" or _sheet_qwen(graph):
         title = "캐릭터 시트 생성"
+    elif "H3FaceTrackCrop" in types or "PixelAIH3FaceSizeFade" in types:
+        title = "H3 Face Fix"
     elif "ConcatenateVideo" in types and ("MiniMaxH3ImageToVideo" in types or "H3ContinuationConditioning" in types):
         title = "H3 영상 이어가기"
     elif "H3DirectPOVConditioning" in types:

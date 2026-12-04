@@ -1968,6 +1968,35 @@ function graphFor(k,d){
     n(260).frame_load_cap=Math.max(0,Number(d.frameCap)||0);
     const face=need(d.sheet,'얼굴 / 캐릭터 시트');
     n(257).image=face;
+    // MainPC model inventory renamed/pruned; keep Face Fix runnable when old template names vanish.
+    const faceFixModels={
+      unet_name:{
+        'Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors':'minimax_h3_ref2va_pruned_int8_convrot.safetensors',
+      },
+      clip_name:{
+        'qwen3vl_32b_minimax_h3_int8_convrot.safetensors':'qwen3vl_32b_heretic_minimax_h3_nvfp4.safetensors',
+      },
+      vae_name:{
+        'minimax_h3_video_vae_int8_convrot.safetensors':'minimax_h3_video_vae_fp16.safetensors',
+      },
+      lora_name:{
+        'pika_h3_flex_turbo_8step_hd_ref2va.safetensors':'H3\\minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors',
+      },
+    };
+    for(const node of Object.values(g)){
+      const inputs=node?.inputs;if(!inputs)continue;
+      for(const [field,map] of Object.entries(faceFixModels)){
+        const cur=inputs[field];
+        if(typeof cur==='string'&&map[cur])inputs[field]=map[cur];
+      }
+    }
+    if(g[15]?.inputs)g[15].inputs.device='cpu';
+    // Skip VOSR2 polish: first-load downloads ~7GB and crashes MainPC under low free disk.
+    if(g[191]?.inputs)g[191].inputs.refined_crops=['183',0];
+    delete g[187];
+    delete g[188];
+    // Safe VideoCombine rejects non-dict audio (silent clips / missing VHS audio).
+    if(g[192]?.inputs)delete g[192].inputs.audio;
     // Identity lock on the tracker + PixelAI H3 ref_image_0 (existing 257→258→259 chain).
     n(163).identity_reference=['257',0];
     n(163).select=d.faceSelect||'largest_face';
