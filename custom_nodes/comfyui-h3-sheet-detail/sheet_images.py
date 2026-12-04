@@ -186,21 +186,22 @@ def three_view_layout():
     draw.ellipse((43,40,213,255),fill=(210,210,210))
     draw.polygon([(95,241),(161,241),(166,275),(234,301),(249,330),(249,371),
                   (7,371),(7,330),(22,301),(90,275)],fill=(200,200,200))
-    # Soft natural standing silhouettes (arms near torso, slight hip offset) — not a T-pose.
-    for x, head, hip in ((384, 168, -6), (640, 130, 4)):
-        draw.ellipse((x - 15, 35, x + 15, 76), fill=(head,) * 3)
+    # Contrapposto placeholders: weight on one leg, free knee soft, arms near torso.
+    for x, head, hip, free in ((384, 168, -10, 8), (640, 130, 8, -6)):
+        draw.ellipse((x - 14, 34, x + 14, 74), fill=(head,) * 3)
         outline = [
-            (x - 8, 72), (x + 8, 72), (x + 10, 80), (x + 22 + hip, 96), (x + 28 + hip, 188),
-            (x + 24 + hip, 190), (x + 16, 130), (x + 18, 210), (x + 14, 330), (x + 18, 344),
-            (x + 4, 344), (x + hip // 2, 228), (x - 4, 344), (x - 18, 344), (x - 14, 330),
-            (x - 18, 210), (x - 16, 130), (x - 24 + hip, 190), (x - 28 + hip, 188),
-            (x - 22 + hip, 96), (x - 10, 80),
+            (x - 7, 70), (x + 7, 70), (x + 9, 78), (x + 18 + hip, 94), (x + 24 + hip, 186),
+            (x + 20 + hip, 188), (x + 12, 128), (x + 14 + free // 2, 208),
+            (x + 10 + free, 328), (x + 16 + free, 344), (x + 2 + free, 344),
+            (x + hip // 2, 226), (x - 6 - free // 2, 344), (x - 18 - free // 2, 344),
+            (x - 12, 328), (x - 16, 208), (x - 14, 128), (x - 20 + hip, 188),
+            (x - 24 + hip, 186), (x - 18 + hip, 94), (x - 9, 78),
         ]
         draw.polygon(outline, fill=(195, 195, 195))
         if x == 384:
             for eye in (x - 5, x + 5):
-                draw.ellipse((eye - 2, 50, eye + 2, 54), fill=(80,) * 3)
-            draw.line([(x - 3, 64), (x + 3, 64)], fill=(100,) * 3, width=2)
+                draw.ellipse((eye - 2, 49, eye + 2, 53), fill=(80,) * 3)
+            draw.line([(x - 3, 63), (x + 3, 63)], fill=(100,) * 3, width=2)
     return canvas.filter(ImageFilter.GaussianBlur(3))
 
 
@@ -222,8 +223,8 @@ class BodyPlans:
             prompt=("Turn the three placeholders in the first reference into three studio photographs of the one person "
                     "in the second reference. Preserve the positions and scale of these three subjects across one canvas: "
                     "a large front-facing head-and-shoulders portrait with both eyes open looking straight at the camera; "
-                    "in the center, a natural full-length frontal standing portrait looking straight at the camera with a "
-                    "slight weight shift and relaxed arms — keep facial identity sharp and undistorted; "
+                    "in the center, a natural full-length frontal standing portrait looking straight at the camera with "
+                    "clear contrapposto weight shift and relaxed arms — keep facial identity sharp and undistorted; "
                     "on the right, a full-length photograph "
                     "from directly behind: nape, back of outfit and heels visible, head turned directly away. "
                     + STANDING_POSE + FRONT_FACING + SHEET_BACKDROP +
@@ -239,7 +240,7 @@ class BodyPlans:
             clothing=ImageOps.contain(body,(512,768),method=Image.Resampling.LANCZOS)
             references.paste(clothing,(512+(512-clothing.width)//2,(768-clothing.height)//2))
             return {"refs":[tensor(three_view_layout()),tensor(references)],"prompt":prompt,"dims":(1536,768),
-                    "layout_reference":True,"edit_strength":0.88},None
+                    "layout_reference":True,"edit_strength":0.84},None
         refs=[person,tensor(face)]
         plans=[]
         for direction in ("facing straight forward in a natural standing portrait from crown to soles at the same scale as the rear photograph",

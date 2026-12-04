@@ -12,9 +12,10 @@ import folder_paths
 
 STANDING_POSE = (
     "For every body view use a natural standing studio portrait, regardless of the pose in the clothing reference. "
-    "Stand upright on both feet with a slight natural weight shift onto one leg — not a stiff military-attention "
-    "stance and not a mannequin T-pose. Soft knees (not locked), relaxed shoulders, arms hanging loosely beside "
-    "the body with a little natural space from the torso, soft hands. Feet about hip-width, not planted wide. "
+    "Contrapposto: shift most weight onto one leg so the hip on that side sits slightly higher and the free knee "
+    "softens a little. Shoulders stay relaxed and nearly level. Arms hang loosely with a finger-width gap from the "
+    "torso; hands soft, not fists. Feet about hip-width with toes angled a few degrees outward — never glued "
+    "together, never planted wide like a mannequin or military attention, never a T-pose. "
     "No crouch, half-sitting, slumped torso or leaning on furniture. "
 )
 

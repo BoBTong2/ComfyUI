@@ -12,8 +12,8 @@ SINGLE_LAYOUT = (
     "standing full-length FRONT view in the MIDDLE with the entire head and face visible, and a full-length BACK view at the RIGHT. "
     "Photograph both standing views from the same camera distance and height, crown to soles. "
     "Align both shoulder lines and both pairs of shoes. Leave white wall above both heads and white floor below the shoes. Both pairs of shoes and their shadows "
-    "are surrounded by floor on all sides. Matching scale and outfit. Middle: natural standing portrait facing the camera, slight weight shift OK, "
-    "relaxed arms, both eyes open looking straight at the camera — not a stiff mannequin or military stance. Right: head aligned with shoulders, nose pointing straight away "
+    "are surrounded by floor on all sides. Matching scale and outfit. Middle: natural standing portrait facing the camera with visible contrapposto "
+    "weight shift and relaxed arms, both eyes open looking straight at the camera — not feet-together attention, not a mannequin. Right: head aligned with shoulders, nose pointing straight away "
     "from the lens, only the back of the hair and nape visible, back of the same outfit, heels facing viewer. "
     "Left: head and collarbones at much larger scale, both eyes open looking straight into the lens. Soft even light, pure white sweep, no writing or boxes."
 )
@@ -269,7 +269,7 @@ class KreaSheetKSampler:
 
     @staticmethod
     def paste_open_face(sheet, open_portrait, x0, x1):
-        """Paste the open-eye portrait face onto the body panel with eye-aligned similarity."""
+        """Paste a tight open-eye face crop onto the body panel, scaled by inter-eye distance."""
         import cv2
         import numpy as np
         import torch
@@ -282,39 +282,49 @@ class KreaSheetKSampler:
         if dest is None or src is None:
             return sheet
         dx, dy, dw, dh, dlm = dest
-        _, _, _, _, slm = src
-        # Similarity from portrait eyes(+nose) → body-panel face; avoids squash from box stretch.
-        matrix, _ = cv2.estimateAffinePartial2D(
-            slm[:3].astype(np.float32), dlm[:3].astype(np.float32), method=cv2.LMEDS)
-        if matrix is None:
-            # Fallback: uniform scale from inter-eye distance, centered on nose.
-            src_eye = float(np.linalg.norm(slm[0] - slm[1]))
-            dst_eye = float(np.linalg.norm(dlm[0] - dlm[1]))
-            if src_eye < 1 or dst_eye < 1:
-                return sheet
-            scale = dst_eye / src_eye
-            cx, cy = float(slm[2, 0]), float(slm[2, 1])
-            tx = float(dlm[2, 0]) - scale * cx
-            ty = float(dlm[2, 1]) - scale * cy
-            matrix = np.float32([[scale, 0.0, tx], [0.0, scale, ty]])
-        warped = cv2.warpAffine(
-            portrait, matrix, (w, h), flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_REFLECT_101)
-        # Feathered oval on the dest face only — no NORMAL_CLONE smear/squash.
-        pad = int(round(0.18 * max(dw, dh)))
-        x0f, y0f = max(0, dx - pad), max(0, dy - pad)
-        x1f, y1f = min(w, dx + dw + pad), min(h, dy + dh + int(round(1.15 * pad)))
-        box_w, box_h = x1f - x0f, y1f - y0f
-        if box_w < 8 or box_h < 8:
+        sx, sy, sw, sh, slm = src
+        src_eye = float(np.linalg.norm(slm[0] - slm[1]))
+        dst_eye = float(np.linalg.norm(dlm[0] - dlm[1]))
+        if src_eye < 1 or dst_eye < 1:
             return sheet
-        mask = np.zeros((h, w), np.float32)
+        scale = dst_eye / src_eye
+        # Crop a face oval from the portrait (eyes/nose/mouth), not the whole headshot square.
+        pad = int(round(0.35 * max(sw, sh)))
+        y0s, y1s = max(0, sy - pad), min(portrait.shape[0], sy + sh + int(round(0.45 * pad)))
+        x0s, x1s = max(0, sx - pad), min(portrait.shape[1], sx + sw + pad)
+        crop = portrait[y0s:y1s, x0s:x1s]
+        if crop.size == 0:
+            return sheet
+        new_w = max(8, int(round(crop.shape[1] * scale)))
+        new_h = max(8, int(round(crop.shape[0] * scale)))
+        fitted = cv2.resize(crop, (new_w, new_h), interpolation=cv2.INTER_LANCZOS4)
+        # Align crop so the nose lands on the destination nose.
+        nose = slm[2]
+        local_nose = ((nose[0] - x0s) * scale, (nose[1] - y0s) * scale)
+        paste_x = int(round(dlm[2, 0] - local_nose[0]))
+        paste_y = int(round(dlm[2, 1] - local_nose[1]))
+        canvas = panel.copy()
+        x0p, y0p = max(0, paste_x), max(0, paste_y)
+        x1p, y1p = min(w, paste_x + new_w), min(h, paste_y + new_h)
+        if x1p - x0p < 8 or y1p - y0p < 8:
+            return sheet
+        src_x0, src_y0 = x0p - paste_x, y0p - paste_y
+        patch = fitted[src_y0:src_y0 + (y1p - y0p), src_x0:src_x0 + (x1p - x0p)]
+        # Soft face oval only — no box stretch, no NORMAL_CLONE smear.
+        face_pad = int(round(0.22 * max(dw, dh)))
+        mask_full = np.zeros((h, w), np.float32)
         cv2.ellipse(
-            mask, (x0f + box_w // 2, y0f + box_h // 2),
-            (max(1, box_w // 2 - 1), max(1, box_h // 2 - 1)), 0, 0, 360, 1.0, -1)
-        mask = cv2.GaussianBlur(mask, (0, 0), sigmaX=max(1.0, box_w * 0.045))
-        alpha = mask[..., None]
-        blended = np.clip(warped.astype(np.float32) * alpha + panel.astype(np.float32) * (1.0 - alpha), 0, 255)
+            mask_full,
+            (int(round(dx + dw / 2)), int(round(dy + dh / 2))),
+            (max(1, dw // 2 + face_pad // 2), max(1, dh // 2 + face_pad // 2)),
+            0, 0, 360, 1.0, -1)
+        mask_full = cv2.GaussianBlur(mask_full, (0, 0), sigmaX=max(1.2, dw * 0.06))
+        region = mask_full[y0p:y1p, x0p:x1p][..., None]
+        canvas[y0p:y1p, x0p:x1p] = np.clip(
+            patch.astype(np.float32) * region + canvas[y0p:y1p, x0p:x1p].astype(np.float32) * (1.0 - region),
+            0, 255).astype(np.uint8)
         out = sheet.clone()
-        out[0, :, x0:x1, :3] = torch.from_numpy(blended.astype(np.float32) / 255.0).to(
+        out[0, :, x0:x1, :3] = torch.from_numpy(canvas.astype(np.float32) / 255.0).to(
             device=sheet.device, dtype=sheet.dtype)
         return out
 
@@ -419,18 +429,20 @@ class KreaSheetKSampler:
                 "Turn the three placeholders in the first reference into three studio photographs of the one person "
                 "in the second reference, as one finished character sheet. "
                 "Left: large front-facing head-and-shoulders portrait with both eyes open looking at the camera. "
-                "Middle: natural full-length frontal standing portrait, crown to soles, slight weight shift OK, "
-                "relaxed arms, eyes open looking at the camera — keep the same facial identity as the left portrait "
-                "without stretching or smearing the face. "
-                "Right: full-length view from directly behind — nape, back of outfit and heels, face hidden. "
+                "Middle: natural full-length frontal standing portrait, crown to soles, clear contrapposto weight "
+                "shift, soft free knee, relaxed arms with a little space from the torso, eyes open looking at the "
+                "camera. Copy the left portrait's facial identity onto this front body — same eye spacing, nose and "
+                "jaw — without stretching, smearing or miniaturizing the face. "
+                "Right: full-length view from directly behind — nape, back of outfit and heels, face hidden, head "
+                "facing straight away (not a profile turn). "
                 + STANDING_POSE + FRONT_FACING + SHEET_BACKDROP +
                 "Use the open-eyed portrait on the left of the second reference for face and hair; use the clothing "
                 "photo on its right for wardrobe and build, including how open the shirt is. "
                 "Keep the same hair length and parting — no new ponytail. "
                 "Align both standing views at the same scale. No other subjects, lettering, borders or props."
             )
-            # Slightly below prior 0.95 so Krea keeps portrait identity while restaging pose/backdrop.
-            body_plan["edit_strength"] = 0.88
+            # Keep enough denoise to restage pose/backdrop while preserving portrait identity for the face paste.
+            body_plan["edit_strength"] = 0.84
             sheet = KreaSheetKSampler.whiten_studio(edit(body_plan, 1))
             # Rebuild a clean three-panel canvas: Qwen open-eye portrait | front | back.
             import numpy as np
