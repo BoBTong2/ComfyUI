@@ -10,10 +10,10 @@ SEPARATE = "세 시점 따로 생성"
 SINGLE_LAYOUT = (
     "Landscape photographic model sheet on a pure white seamless studio backdrop. A large beauty headshot of the subject at the LEFT, a small "
     "standing full-length FRONT view in the MIDDLE with the entire head and face visible, and a full-length BACK view at the RIGHT. "
-    "Photograph both standing views from the same camera distance and height, crown to soles, knees straight. "
+    "Photograph both standing views from the same camera distance and height, crown to soles. "
     "Align both shoulder lines and both pairs of shoes. Leave white wall above both heads and white floor below the shoes. Both pairs of shoes and their shadows "
-    "are surrounded by floor on all sides. Matching scale and outfit. Middle: squared shoulders and hips, both "
-    "knees and toes facing the viewer, both eyes open looking straight at the camera. Right: head squarely aligned with shoulders, nose pointing straight away "
+    "are surrounded by floor on all sides. Matching scale and outfit. Middle: natural standing portrait facing the camera, slight weight shift OK, "
+    "relaxed arms, both eyes open looking straight at the camera — not a stiff mannequin or military stance. Right: head aligned with shoulders, nose pointing straight away "
     "from the lens, only the back of the hair and nape visible, back of the same outfit, heels facing viewer. "
     "Left: head and collarbones at much larger scale, both eyes open looking straight into the lens. Soft even light, pure white sweep, no writing or boxes."
 )
@@ -46,8 +46,8 @@ SHEET_BUILD_CLAUSE = (
     "\nThe attached image is a photograph of ONE person used as the identity source for a studio character sheet. "
     "Preserve their exact face (age, face shape, eyes, nose, lips, skin tone), hair (color, length, style, parting) "
     "and every visible clothing item (type, color, material, fit, footwear, accessories, jewelry). "
-    "Do not invent a different person, hair color, or wardrobe. Restage onto a pure white studio backdrop as upright "
-    "standing views with both eyes open looking straight at the camera in face and front panels; "
+    "Do not invent a different person, hair color, or wardrobe. Restage onto a pure white studio backdrop as natural "
+    "standing portrait views with both eyes open looking straight at the camera in face and front panels; "
     "appearance and outfit must stay the same."
 )
 
@@ -82,7 +82,7 @@ class KreaCompositionPreset:
                 layout = SINGLE_LAYOUT
             shared = ("\nDescribe the single subject for a studio character reference in English. "
                       "Faithfully preserve facial identity and every visible clothing color and accessory from the reference photograph. "
-                      "Do not change hair color, face, age or outfit. The renderer supplies upright standing studio poses, "
+                      "Do not change hair color, face, age or outfit. The renderer supplies natural standing studio portraits, "
                       "open eyes looking at the camera for face/front panels, and a pure white backdrop. "
                       "Write only the character description.")
         elif preset == SHEET_SCENE:
@@ -247,8 +247,10 @@ class KreaSheetKSampler:
 
     @staticmethod
     def _yunet_face(rgb, score=0.55):
+        """Return (x, y, w, h, landmarks5x2) in image pixels, or None."""
         from pathlib import Path
         import cv2
+        import numpy as np
         import folder_paths
         h, w = rgb.shape[:2]
         scale = min(2.0, 1024 / max(h, w))
@@ -261,12 +263,13 @@ class KreaSheetKSampler:
         if rows is None or len(rows) == 0:
             return None
         row = min(rows, key=lambda r: abs((r[0] + r[2] / 2) - bgr.shape[1] / 2))
-        x, y, fw, fh = [int(round(v / scale)) for v in row[:4]]
-        return x, y, fw, fh
+        box = [float(v) / scale for v in row[:4]]
+        lm = np.asarray(row[4:14], dtype=np.float32).reshape(5, 2) / scale
+        return int(round(box[0])), int(round(box[1])), int(round(box[2])), int(round(box[3])), lm
 
     @staticmethod
     def paste_open_face(sheet, open_portrait, x0, x1):
-        """Replace only the face oval inside [x0:x1] with the open-eye portrait face."""
+        """Paste the open-eye portrait face onto the body panel with eye-aligned similarity."""
         import cv2
         import numpy as np
         import torch
@@ -278,23 +281,38 @@ class KreaSheetKSampler:
         src = KreaSheetKSampler._yunet_face(portrait)
         if dest is None or src is None:
             return sheet
-        dx, dy, dw, dh = dest
-        sx, sy, sw, sh = src
-        # Slight pad so hairline/chin blend, but stay inside the face—not the whole square portrait.
-        dpad = int(round(0.12 * max(dw, dh)))
-        spad = int(round(0.08 * max(sw, sh)))
-        src_crop = portrait[max(0, sy - spad):min(portrait.shape[0], sy + sh + spad),
-                            max(0, sx - spad):min(portrait.shape[1], sx + sw + spad)]
-        x0f, y0f = max(0, dx - dpad), max(0, dy - dpad)
-        x1f, y1f = min(w, dx + dw + dpad), min(h, dy + dh + dpad)
+        dx, dy, dw, dh, dlm = dest
+        _, _, _, _, slm = src
+        # Similarity from portrait eyes(+nose) → body-panel face; avoids squash from box stretch.
+        matrix, _ = cv2.estimateAffinePartial2D(
+            slm[:3].astype(np.float32), dlm[:3].astype(np.float32), method=cv2.LMEDS)
+        if matrix is None:
+            # Fallback: uniform scale from inter-eye distance, centered on nose.
+            src_eye = float(np.linalg.norm(slm[0] - slm[1]))
+            dst_eye = float(np.linalg.norm(dlm[0] - dlm[1]))
+            if src_eye < 1 or dst_eye < 1:
+                return sheet
+            scale = dst_eye / src_eye
+            cx, cy = float(slm[2, 0]), float(slm[2, 1])
+            tx = float(dlm[2, 0]) - scale * cx
+            ty = float(dlm[2, 1]) - scale * cy
+            matrix = np.float32([[scale, 0.0, tx], [0.0, scale, ty]])
+        warped = cv2.warpAffine(
+            portrait, matrix, (w, h), flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_REFLECT_101)
+        # Feathered oval on the dest face only — no NORMAL_CLONE smear/squash.
+        pad = int(round(0.18 * max(dw, dh)))
+        x0f, y0f = max(0, dx - pad), max(0, dy - pad)
+        x1f, y1f = min(w, dx + dw + pad), min(h, dy + dh + int(round(1.15 * pad)))
         box_w, box_h = x1f - x0f, y1f - y0f
-        if src_crop.size == 0 or box_w < 8 or box_h < 8:
+        if box_w < 8 or box_h < 8:
             return sheet
-        fitted = cv2.resize(src_crop, (box_w, box_h), interpolation=cv2.INTER_LANCZOS4)
-        mask = np.zeros(fitted.shape[:2], np.uint8)
-        cv2.ellipse(mask, (box_w // 2, box_h // 2), (box_w // 2 - 1, box_h // 2 - 1), 0, 0, 360, 255, -1)
-        center = (x0f + box_w // 2, y0f + box_h // 2)
-        blended = cv2.seamlessClone(fitted, panel, mask, center, cv2.NORMAL_CLONE)
+        mask = np.zeros((h, w), np.float32)
+        cv2.ellipse(
+            mask, (x0f + box_w // 2, y0f + box_h // 2),
+            (max(1, box_w // 2 - 1), max(1, box_h // 2 - 1)), 0, 0, 360, 1.0, -1)
+        mask = cv2.GaussianBlur(mask, (0, 0), sigmaX=max(1.0, box_w * 0.045))
+        alpha = mask[..., None]
+        blended = np.clip(warped.astype(np.float32) * alpha + panel.astype(np.float32) * (1.0 - alpha), 0, 255)
         out = sheet.clone()
         out[0, :, x0:x1, :3] = torch.from_numpy(blended.astype(np.float32) / 255.0).to(
             device=sheet.device, dtype=sheet.dtype)
@@ -401,7 +419,9 @@ class KreaSheetKSampler:
                 "Turn the three placeholders in the first reference into three studio photographs of the one person "
                 "in the second reference, as one finished character sheet. "
                 "Left: large front-facing head-and-shoulders portrait with both eyes open looking at the camera. "
-                "Middle: full-length frontal standing photograph, crown to soles, eyes open looking at the camera. "
+                "Middle: natural full-length frontal standing portrait, crown to soles, slight weight shift OK, "
+                "relaxed arms, eyes open looking at the camera — keep the same facial identity as the left portrait "
+                "without stretching or smearing the face. "
                 "Right: full-length view from directly behind — nape, back of outfit and heels, face hidden. "
                 + STANDING_POSE + FRONT_FACING + SHEET_BACKDROP +
                 "Use the open-eyed portrait on the left of the second reference for face and hair; use the clothing "
@@ -409,7 +429,8 @@ class KreaSheetKSampler:
                 "Keep the same hair length and parting — no new ponytail. "
                 "Align both standing views at the same scale. No other subjects, lettering, borders or props."
             )
-            body_plan["edit_strength"] = 0.95
+            # Slightly below prior 0.95 so Krea keeps portrait identity while restaging pose/backdrop.
+            body_plan["edit_strength"] = 0.88
             sheet = KreaSheetKSampler.whiten_studio(edit(body_plan, 1))
             # Rebuild a clean three-panel canvas: Qwen open-eye portrait | front | back.
             import numpy as np

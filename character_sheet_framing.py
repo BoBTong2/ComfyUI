@@ -11,10 +11,11 @@ import folder_paths
 
 
 STANDING_POSE = (
-    "For every body view use an upright standing studio pose, regardless of the pose in the clothing reference. "
-    "Both legs are fully extended: each hip, knee and ankle forms a vertical line. Keep the pelvis directly "
-    "over the ankles, weight evenly on both feet, soles flat and hip-width apart. Let the arms hang beside "
-    "the thighs. No bent knees, half-sitting, crouching, slumped torso or leaning on furniture. "
+    "For every body view use a natural standing studio portrait, regardless of the pose in the clothing reference. "
+    "Stand upright on both feet with a slight natural weight shift onto one leg — not a stiff military-attention "
+    "stance and not a mannequin T-pose. Soft knees (not locked), relaxed shoulders, arms hanging loosely beside "
+    "the body with a little natural space from the torso, soft hands. Feet about hip-width, not planted wide. "
+    "No crouch, half-sitting, slumped torso or leaning on furniture. "
 )
 
 # Face + front full-body panels: override closed eyes / looking away / slumped pose from the identity photo.

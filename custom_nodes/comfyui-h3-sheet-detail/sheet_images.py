@@ -186,18 +186,21 @@ def three_view_layout():
     draw.ellipse((43,40,213,255),fill=(210,210,210))
     draw.polygon([(95,241),(161,241),(166,275),(234,301),(249,330),(249,371),
                   (7,371),(7,330),(22,301),(90,275)],fill=(200,200,200))
-    for x,head in ((384,168),(640,130)):
-        draw.ellipse((x-17,35,x+17,80),fill=(head,)*3)
-        outline=[(x-9,76),(x+9,76),(x+11,84),(x+40,92),(x+52,191),
-                      (x+44,193),(x+28,127),(x+29,209),(x+19,332),(x+23,344),
-                      (x+5,344),(x,226),(x-5,344),(x-23,344),(x-19,332),
-                      (x-29,209),(x-28,127),(x-44,193),(x-52,191),(x-40,92),
-                      (x-11,84)]
-        draw.polygon(outline,fill=(195,195,195))
-        if x==384:
-            for eye in (x-6,x+6):
-                draw.ellipse((eye-2,52,eye+2,56),fill=(80,)*3)
-            draw.line([(x-4,67),(x+4,67)],fill=(100,)*3,width=2)
+    # Soft natural standing silhouettes (arms near torso, slight hip offset) — not a T-pose.
+    for x, head, hip in ((384, 168, -6), (640, 130, 4)):
+        draw.ellipse((x - 15, 35, x + 15, 76), fill=(head,) * 3)
+        outline = [
+            (x - 8, 72), (x + 8, 72), (x + 10, 80), (x + 22 + hip, 96), (x + 28 + hip, 188),
+            (x + 24 + hip, 190), (x + 16, 130), (x + 18, 210), (x + 14, 330), (x + 18, 344),
+            (x + 4, 344), (x + hip // 2, 228), (x - 4, 344), (x - 18, 344), (x - 14, 330),
+            (x - 18, 210), (x - 16, 130), (x - 24 + hip, 190), (x - 28 + hip, 188),
+            (x - 22 + hip, 96), (x - 10, 80),
+        ]
+        draw.polygon(outline, fill=(195, 195, 195))
+        if x == 384:
+            for eye in (x - 5, x + 5):
+                draw.ellipse((eye - 2, 50, eye + 2, 54), fill=(80,) * 3)
+            draw.line([(x - 3, 64), (x + 3, 64)], fill=(100,) * 3, width=2)
     return canvas.filter(ImageFilter.GaussianBlur(3))
 
 
@@ -219,8 +222,9 @@ class BodyPlans:
             prompt=("Turn the three placeholders in the first reference into three studio photographs of the one person "
                     "in the second reference. Preserve the positions and scale of these three subjects across one canvas: "
                     "a large front-facing head-and-shoulders portrait with both eyes open looking straight at the camera; "
-                    "in the center, a full-length frontal photograph looking straight at the camera: eyes, chest, "
-                    "front neckline, fronts of knees and toes face the viewer; on the right, a full-length photograph "
+                    "in the center, a natural full-length frontal standing portrait looking straight at the camera with a "
+                    "slight weight shift and relaxed arms — keep facial identity sharp and undistorted; "
+                    "on the right, a full-length photograph "
                     "from directly behind: nape, back of outfit and heels visible, head turned directly away. "
                     + STANDING_POSE + FRONT_FACING + SHEET_BACKDROP +
                     "Photograph both standing views head to toe at identical scale "
@@ -235,12 +239,12 @@ class BodyPlans:
             clothing=ImageOps.contain(body,(512,768),method=Image.Resampling.LANCZOS)
             references.paste(clothing,(512+(512-clothing.width)//2,(768-clothing.height)//2))
             return {"refs":[tensor(three_view_layout()),tensor(references)],"prompt":prompt,"dims":(1536,768),
-                    "layout_reference":True,"edit_strength":0.92},None
+                    "layout_reference":True,"edit_strength":0.88},None
         refs=[person,tensor(face)]
         plans=[]
-        for direction in ("facing straight forward, showing the full standing figure from crown to soles at the same scale as the rear photograph",
+        for direction in ("facing straight forward in a natural standing portrait from crown to soles at the same scale as the rear photograph",
                           "facing directly away, showing only the back of the head and outfit, with the face completely hidden"):
-            prompt=(f"Change the pose and camera angle. Have this person stand up straight on both feet, {direction}. "
+            prompt=(f"Change the pose and camera angle. Have this person stand naturally on both feet, {direction}. "
                     + STANDING_POSE + (FRONT_FACING if "forward" in direction else "") + SHEET_BACKDROP +
                     "Re-create the same person and exactly the same outfit in a pure white studio. "
                     "Center the torso on the vertical midline of this single panel. Leave equal clear space "
