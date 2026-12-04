@@ -353,9 +353,9 @@ class KreaSheetKSampler:
                 (face_pil, body_pil.convert("RGB")), "세 시점 따로 생성")
             for plan in (front_plan, back_plan):
                 plan["dims"] = body_dims
-                plan["edit_strength"] = 0.95
-            front = KreaSheetKSampler.whiten_studio(edit(front_plan, 1))
-            back = KreaSheetKSampler.whiten_studio(edit(back_plan, 2))
+                plan.pop("edit_strength", None)  # empty latent — do not start from looking-down clothing pixels
+            front = KreaSheetKSampler.whiten_studio(edit(front_plan, 1, denoise=1.0))
+            back = KreaSheetKSampler.whiten_studio(edit(back_plan, 2, denoise=1.0))
             front_pil = KreaSheetKSampler._panel_to_pil(front)
             back_pil = KreaSheetKSampler._panel_to_pil(back)
             front_pil, back_pil = match_body_views(front_pil, back_pil, hide_front_face=False)

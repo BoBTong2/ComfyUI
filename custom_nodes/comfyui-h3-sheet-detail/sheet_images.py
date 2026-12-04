@@ -243,26 +243,29 @@ class BodyPlans:
             references.paste(clothing,(512+(512-clothing.width)//2,(768-clothing.height)//2))
             return {"refs":[tensor(three_view_layout()),tensor(references)],"prompt":prompt,"dims":(1536,768),
                     "layout_reference":True,"edit_strength":0.90},None
-        refs=[person,tensor(face)]
+        # Open-eye face as primary identity (A); clothing photo as wardrobe (B).
+        # No edit_strength → empty latent, so looking-down source pixels are not the noise start.
+        face_board=tensor(ImageOps.pad(face,(512,768),method=Image.Resampling.LANCZOS,color=(255,255,255)))
+        refs=[face_board,person]
         plans=[]
         for direction, face_bits in (
             ("facing straight forward in a natural standing portrait from crown to soles",
              FRONT_FACING + NEUTRAL_EXPRESSION +
-             "Head upright and level — do not keep a downward chin or closed eyes from the clothing photo. "
+             "Head upright and level with both eyes open into the lens. "
              "Draw the face as part of this same full-body photograph — continuous skin and light from jaw into neck. "),
             ("facing directly away with the back of the head square to the camera, face completely hidden",
              "Nose points straight away from the lens; do not turn to profile. "
              "Keep the same loose hair length and parting as the front view — no new ponytail. "),
         ):
-            prompt=(f"Change the pose and camera angle. Have this person stand naturally on both feet, {direction}. "
+            prompt=(f"Create one new pure-white studio photograph of this person standing naturally, {direction}. "
                     + STANDING_POSE + face_bits + SHEET_BACKDROP +
-                    "Re-create the same person and exactly the same outfit in a pure white studio. "
-                    "Use reference two for face/hair identity and reference one for wardrobe and build. "
-                    "Ignore the source photo's seated or looking-down pose. "
+                    "Match facial identity and hair to reference one. Match exact wardrobe, build and colors to "
+                    "reference two — shirt openness, skirt or trousers, shoes. Do not copy a seated pose, "
+                    "downward chin or closed eyes from either reference. "
                     "Center the torso on the vertical midline of this single panel. Leave equal clear space "
                     "beside each arm. Pull the camera back to show the entire crown and both shoes. Leave clearly "
                     "visible empty studio wall above the hair and floor below the feet.")
-            plans.append({"refs":refs,"prompt":prompt,"dims":(512,768),"restage_person":True,"edit_strength":0.95})
+            plans.append({"refs":refs,"prompt":prompt,"dims":(512,768),"restage_person":True})
         return tuple(plans)
 
 
