@@ -224,8 +224,8 @@ class BodyPlans:
                     "in the second reference. Preserve the positions and scale of these three subjects across one canvas: "
                     "a large front-facing head-and-shoulders portrait with both eyes open looking straight at the camera; "
                     "in the center, a natural full-length frontal standing portrait looking straight at the camera with "
-                    "clear contrapposto weight shift and relaxed arms — same living face as the left portrait, continuous "
-                    "skin tone and lighting with this body (not a pasted mask); "
+                    "clear contrapposto weight shift and relaxed arms — face drawn as part of this same full-body "
+                    "exposure with continuous neck lighting (do not paste the left headshot onto the body); "
                     "on the right, a full-length photograph "
                     "from directly behind: nape, back of outfit and heels visible, head turned directly away. "
                     + STANDING_POSE + FRONT_FACING + SHEET_BACKDROP +

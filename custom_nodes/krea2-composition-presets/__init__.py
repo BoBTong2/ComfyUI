@@ -289,8 +289,36 @@ class KreaSheetKSampler:
         return cv2.cvtColor(np.clip(out, 0, 255).astype(np.uint8), cv2.COLOR_LAB2RGB)
 
     @staticmethod
+    def harmonize_face_to_neck(panel_rgb, face):
+        """Pull face Lab stats toward this panel's neck so the head is not a pasted mask."""
+        import cv2
+        import numpy as np
+
+        dx, dy, dw, dh, dlm = face
+        h, w = panel_rgb.shape[:2]
+        face_m = np.zeros((h, w), np.float32)
+        neck_m = np.zeros((h, w), np.float32)
+        cx = int(round(dx + dw / 2))
+        cy = int(round(dy + dh * 0.45))
+        cv2.ellipse(face_m, (cx, cy), (max(2, dw // 2), max(2, int(dh * 0.52))), 0, 0, 360, 1.0, -1)
+        # Exclude eyes/mouth so only skin shifts toward the neck.
+        for pt, rad in ((dlm[0], dw // 9), (dlm[1], dw // 9), (dlm[2], dw // 12),
+                        (dlm[3], dw // 11), (dlm[4], dw // 11)):
+            cv2.circle(face_m, (int(round(pt[0])), int(round(pt[1]))), max(2, rad), 0.0, -1)
+        chin_y = int(round(dy + dh * 0.92))
+        cv2.ellipse(
+            neck_m, (cx, min(h - 1, chin_y + max(4, dh // 5))),
+            (max(3, int(dw * 0.28)), max(3, int(dh * 0.22))), 0, 0, 360, 1.0, -1)
+        matched = KreaSheetKSampler._match_lab_stats(panel_rgb, panel_rgb, face_m, neck_m)
+        soft = cv2.GaussianBlur(face_m, (0, 0), sigmaX=max(1.2, dw * 0.05))
+        soft = np.clip(soft * 0.55, 0, 0.55)[..., None]
+        return np.clip(
+            matched.astype(np.float32) * soft + panel_rgb.astype(np.float32) * (1.0 - soft), 0, 255
+        ).astype(np.uint8)
+
+    @staticmethod
     def open_body_eyes(sheet, open_portrait, x0, x1):
-        """Open body-panel eyes only — keep the generated face/skin/lighting continuous with the body."""
+        """Harmonize face→neck lighting, then open eyes only (no full-face paste)."""
         import cv2
         import numpy as np
         import torch
@@ -300,14 +328,23 @@ class KreaSheetKSampler:
         h, w = panel.shape[:2]
         dest = KreaSheetKSampler._yunet_face(panel)
         src = KreaSheetKSampler._yunet_face(portrait)
-        if dest is None or src is None:
+        if dest is None:
             return sheet
         _, _, dw, dh, dlm = dest
+        panel = KreaSheetKSampler.harmonize_face_to_neck(panel, dest)
+        if src is None:
+            out = sheet.clone()
+            out[0, :, x0:x1, :3] = torch.from_numpy(panel.astype(np.float32) / 255.0).to(
+                device=sheet.device, dtype=sheet.dtype)
+            return out
         _, _, _, _, slm = src
         src_eye = float(np.linalg.norm(slm[0] - slm[1]))
         dst_eye = float(np.linalg.norm(dlm[0] - dlm[1]))
         if src_eye < 1 or dst_eye < 1:
-            return sheet
+            out = sheet.clone()
+            out[0, :, x0:x1, :3] = torch.from_numpy(panel.astype(np.float32) / 255.0).to(
+                device=sheet.device, dtype=sheet.dtype)
+            return out
         matrix, _ = cv2.estimateAffinePartial2D(
             slm[:3].astype(np.float32), dlm[:3].astype(np.float32), method=cv2.LMEDS)
         if matrix is None:
@@ -320,22 +357,16 @@ class KreaSheetKSampler:
         warped = cv2.warpAffine(
             portrait, matrix, (w, h), flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_REFLECT_101)
         canvas = panel.copy()
-        # Only the two eye neighborhoods — never replace cheeks/jaw/forehead (avoids mask look).
-        radius = max(3, int(round(max(dw, dh) * 0.16)))
+        radius = max(3, int(round(max(dw, dh) * 0.15)))
         for eye in (dlm[0], dlm[1]):
             ex, ey = int(round(eye[0])), int(round(eye[1]))
-            x0e, x1e = max(0, ex - radius), min(w, ex + radius)
-            y0e, y1e = max(0, ey - radius), min(h, ey + radius)
-            if x1e - x0e < 4 or y1e - y0e < 4:
-                continue
             local = np.zeros((h, w), np.float32)
-            cv2.ellipse(local, (ex, ey), (radius, max(2, int(radius * 0.72))), 0, 0, 360, 1.0, -1)
-            # Match eyelid/sclera color loosely to nearby cheek skin on the body.
+            cv2.ellipse(local, (ex, ey), (radius, max(2, int(radius * 0.7))), 0, 0, 360, 1.0, -1)
             cheek = np.zeros((h, w), np.float32)
             cv2.circle(cheek, (ex, min(h - 1, ey + radius)), max(2, radius // 2), 1.0, -1)
             matched = KreaSheetKSampler._match_lab_stats(warped, panel, local, cheek)
             soft = cv2.GaussianBlur(local, (0, 0), sigmaX=max(1.0, radius * 0.35))
-            soft = np.clip(soft, 0, 0.85)[..., None]
+            soft = np.clip(soft, 0, 0.78)[..., None]
             canvas = np.clip(
                 matched.astype(np.float32) * soft + canvas.astype(np.float32) * (1.0 - soft), 0, 255
             ).astype(np.uint8)
@@ -446,16 +477,18 @@ class KreaSheetKSampler:
                 "in the second reference, as one finished character sheet. "
                 "Left: large front-facing head-and-shoulders portrait with both eyes open looking at the camera. "
                 "Middle: natural full-length frontal standing portrait, crown to soles, clear contrapposto weight "
-                "shift, soft free knee, relaxed arms with a little space from the torso. Render the middle face as "
-                "one continuous photograph with this body — same skin tone, soft studio light and neck shading as "
-                "the shoulders; both eyes open looking into the lens. Never paste a separate face or mask onto the head. "
+                "shift (one hip slightly higher), soft free knee, relaxed arms with space from the torso — not "
+                "military attention and not feet glued together. Photograph the middle face as part of this same "
+                "full-body exposure: continuous skin tone and soft light from forehead through jaw into the neck "
+                "and collarbones. Both eyes open looking into the lens. Do NOT composite, cut out, or paste the "
+                "left headshot onto the body. "
                 "Right: full-length view from directly behind — nape, back of outfit and heels, face hidden, head "
-                "facing straight away (not a profile turn). "
+                "facing straight away (not a profile turn), same loose hair as the front (no new ponytail). "
                 + STANDING_POSE + FRONT_FACING + SHEET_BACKDROP +
-                "Use the open-eyed portrait on the left of the second reference for face and hair identity; use the "
-                "clothing photo on its right for the exact wardrobe and build, including shirt openness, skirt or "
-                "trousers, and shoes — do not drop or invent garments. "
-                "Keep the same hair length and parting — no new ponytail. "
+                "Left headshot on the second reference is identity only for the LEFT panel. Middle and right must "
+                "be drawn as real full-body studio photos of that same person wearing the exact wardrobe from the "
+                "clothing photo (shirt openness, skirt or trousers, shoes) — do not drop or invent garments. "
+                "Keep the same hair length and parting. "
                 "Align both standing views at the same scale. No other subjects, lettering, borders or props."
             )
             # Restage pose/backdrop while keeping wardrobe; face stays body-native (eyes opened lightly after).
