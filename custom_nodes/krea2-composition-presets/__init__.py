@@ -246,93 +246,6 @@ class KreaSheetKSampler:
             device=pixels.device, dtype=pixels.dtype)
 
     @staticmethod
-    def _yunet_face(rgb, score=0.55):
-        """Return (x, y, w, h, landmarks5x2) in image pixels, or None."""
-        from pathlib import Path
-        import cv2
-        import numpy as np
-        import folder_paths
-        h, w = rgb.shape[:2]
-        scale = min(2.0, 1024 / max(h, w))
-        bgr = cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), None, fx=scale, fy=scale)
-        model = Path(folder_paths.models_dir) / "detection/face_detection_yunet_2023mar.onnx"
-        if not model.is_file():
-            return None
-        detector = cv2.FaceDetectorYN.create(str(model), "", bgr.shape[:2][::-1], score)
-        rows = detector.detect(bgr)[1]
-        if rows is None or len(rows) == 0:
-            return None
-        row = min(rows, key=lambda r: abs((r[0] + r[2] / 2) - bgr.shape[1] / 2))
-        box = [float(v) / scale for v in row[:4]]
-        lm = np.asarray(row[4:14], dtype=np.float32).reshape(5, 2) / scale
-        return int(round(box[0])), int(round(box[1])), int(round(box[2])), int(round(box[3])), lm
-
-    @staticmethod
-    def _match_lab_stats(src_rgb, dst_rgb, src_mask, dst_mask):
-        """Match source skin mean/std in Lab to destination so the blend keeps body lighting."""
-        import cv2
-        import numpy as np
-
-        src_lab = cv2.cvtColor(src_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
-        dst_lab = cv2.cvtColor(dst_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
-        sm = src_mask > 0.5
-        dm = dst_mask > 0.5
-        if sm.sum() < 32 or dm.sum() < 32:
-            return src_rgb
-        out = src_lab.copy()
-        for c in range(3):
-            s = src_lab[..., c][sm]
-            d = dst_lab[..., c][dm]
-            s_std = float(s.std()) + 1e-5
-            d_std = float(d.std()) + 1e-5
-            out[..., c] = (src_lab[..., c] - float(s.mean())) * (d_std / s_std) + float(d.mean())
-        return cv2.cvtColor(np.clip(out, 0, 255).astype(np.uint8), cv2.COLOR_LAB2RGB)
-
-    @staticmethod
-    def harmonize_face_to_neck(panel_rgb, face):
-        """Pull face Lab stats toward this panel's neck so the head is not a pasted mask."""
-        import cv2
-        import numpy as np
-
-        dx, dy, dw, dh, dlm = face
-        h, w = panel_rgb.shape[:2]
-        face_m = np.zeros((h, w), np.float32)
-        neck_m = np.zeros((h, w), np.float32)
-        cx = int(round(dx + dw / 2))
-        cy = int(round(dy + dh * 0.45))
-        cv2.ellipse(face_m, (cx, cy), (max(2, dw // 2), max(2, int(dh * 0.52))), 0, 0, 360, 1.0, -1)
-        # Exclude eyes/mouth so only skin shifts toward the neck.
-        for pt, rad in ((dlm[0], dw // 9), (dlm[1], dw // 9), (dlm[2], dw // 12),
-                        (dlm[3], dw // 11), (dlm[4], dw // 11)):
-            cv2.circle(face_m, (int(round(pt[0])), int(round(pt[1]))), max(2, rad), 0.0, -1)
-        chin_y = int(round(dy + dh * 0.92))
-        cv2.ellipse(
-            neck_m, (cx, min(h - 1, chin_y + max(4, dh // 5))),
-            (max(3, int(dw * 0.28)), max(3, int(dh * 0.22))), 0, 0, 360, 1.0, -1)
-        matched = KreaSheetKSampler._match_lab_stats(panel_rgb, panel_rgb, face_m, neck_m)
-        soft = cv2.GaussianBlur(face_m, (0, 0), sigmaX=max(1.2, dw * 0.05))
-        soft = np.clip(soft * 0.35, 0, 0.35)[..., None]
-        return np.clip(
-            matched.astype(np.float32) * soft + panel_rgb.astype(np.float32) * (1.0 - soft), 0, 255
-        ).astype(np.uint8)
-
-    @staticmethod
-    def soften_body_face_join(sheet, x0, x1):
-        """Light Lab pull of face skin toward this panel's neck — no paste, no second model pass."""
-        import numpy as np
-        import torch
-
-        panel = sheet[0, :, x0:x1, :3].detach().cpu().clamp(0, 1).mul(255).round().byte().numpy()
-        dest = KreaSheetKSampler._yunet_face(panel, score=0.45)
-        if dest is None:
-            return sheet
-        canvas = KreaSheetKSampler.harmonize_face_to_neck(panel, dest)
-        out = sheet.clone()
-        out[0, :, x0:x1, :3] = torch.from_numpy(canvas.astype(np.float32) / 255.0).to(
-            device=sheet.device, dtype=sheet.dtype)
-        return out
-
-    @staticmethod
     def open_eye_portrait(face_bhwc, size, seed):
         """Qwen face pass at denoise 1.0 — proven to open closed source eyes while keeping identity."""
         import nodes
@@ -377,40 +290,6 @@ class KreaSheetKSampler:
         import numpy as np
         rgb = pixels[0].detach().cpu().clamp(0, 1).mul(255).round().byte().numpy()
         return Image.fromarray(rgb)
-
-    @staticmethod
-    def _paste_person(slot, panel):
-        """Paste the largest person onto a white slot; fall back to contain."""
-        import numpy as np
-        from pathlib import Path
-        import folder_paths
-        from PIL import Image, ImageOps
-        from ultralytics import YOLO
-
-        seg = Path(folder_paths.models_dir) / "ultralytics/segm/person_yolov8m-seg.pt"
-        if not seg.is_file():
-            fitted = ImageOps.contain(panel, slot.size, method=Image.Resampling.LANCZOS)
-            slot.paste(fitted, ((slot.width - fitted.width) // 2, (slot.height - fitted.height) // 2))
-            return slot
-        result = YOLO(str(seg)).predict(panel, device="cpu", verbose=False, retina_masks=True, classes=[0])[0]
-        if result.masks is None or not len(result.boxes):
-            fitted = ImageOps.contain(panel, slot.size, method=Image.Resampling.LANCZOS)
-            slot.paste(fitted, ((slot.width - fitted.width) // 2, (slot.height - fitted.height) // 2))
-            return slot
-        areas = [(m > 0.5).sum() for m in result.masks.data.cpu().numpy()]
-        best = int(max(range(len(areas)), key=lambda i: areas[i]))
-        mask = Image.fromarray((result.masks.data[best].cpu().numpy() > 0.5).astype(np.uint8) * 255)
-        if mask.size != panel.size:
-            mask = mask.resize(panel.size, Image.Resampling.NEAREST)
-        if panel.size != slot.size:
-            panel = ImageOps.contain(panel, slot.size, method=Image.Resampling.LANCZOS)
-            mask = ImageOps.contain(mask, slot.size, method=Image.Resampling.NEAREST)
-            ox = (slot.width - panel.width) // 2
-            oy = (slot.height - panel.height) // 2
-            slot.paste(panel, (ox, oy), mask)
-        else:
-            slot.paste(panel, (0, 0), mask)
-        return slot
 
     @staticmethod
     def sheet(model, clip, vae, positive, negative, latent_image, seed, quality, reference=None):
@@ -474,9 +353,8 @@ class KreaSheetKSampler:
                 (face_pil, body_pil.convert("RGB")), "세 시점 따로 생성")
             for plan in (front_plan, back_plan):
                 plan["dims"] = body_dims
-                plan["edit_strength"] = 0.92
+                plan["edit_strength"] = 0.95
             front = KreaSheetKSampler.whiten_studio(edit(front_plan, 1))
-            front = KreaSheetKSampler.soften_body_face_join(front, 0, front.shape[2])
             back = KreaSheetKSampler.whiten_studio(edit(back_plan, 2))
             front_pil = KreaSheetKSampler._panel_to_pil(front)
             back_pil = KreaSheetKSampler._panel_to_pil(back)
@@ -486,9 +364,11 @@ class KreaSheetKSampler:
             canvas = Image.new("RGB", (w_px, h_px), (255, 255, 255))
             face_slot = ImageOps.contain(face_pil, (panel_w, h_px), method=Image.Resampling.LANCZOS)
             canvas.paste(face_slot, ((panel_w - face_slot.width) // 2, (h_px - face_slot.height) // 2))
+            # Backdrop already whitened — contain without YOLO mask to avoid white fringe halos.
             for index, panel in ((1, front_pil), (2, back_pil)):
                 slot = Image.new("RGB", (panel_w, h_px), (255, 255, 255))
-                KreaSheetKSampler._paste_person(slot, panel)
+                fitted = ImageOps.contain(panel, slot.size, method=Image.Resampling.LANCZOS)
+                slot.paste(fitted, ((slot.width - fitted.width) // 2, (slot.height - fitted.height) // 2))
                 canvas.paste(slot, (index * panel_w, 0))
             pixels = torch.from_numpy(np.array(canvas, dtype=np.float32) / 255.0).unsqueeze(0)
             if front.device.type != "cpu":
