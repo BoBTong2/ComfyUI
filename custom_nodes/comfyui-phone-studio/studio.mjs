@@ -307,10 +307,43 @@ function h3PhotoPresetPromptNote(d){
   if(d.preset===presets[0])return '';
   return IMAGE_WRITER_PRESET_NOTES[d.imagePreset]||'';
 }
+// Sheet identity needs a photo reference + KreaSheetKSampler.reference (StoryImageConditioning).
+// Apply these whenever the sheet preset is selected so the user does not retune manually.
+function applySheetIdentityDefaults(d,owner=mode){
+  if(d.preset!==presets[0]){
+    d._sheetPresetActive=false;
+    return false;
+  }
+  const entering=!d._sheetPresetActive;
+  d._sheetPresetActive=true;
+  if(owner==='image_h3'){
+    d.branch='ref';
+    d.queueWriter=false;
+    d.writerBackend='qwen';
+    d.imagePreset='none';
+    setDraft('branch',d.branch,owner);
+    setDraft('queueWriter',false,owner);
+    setDraft('writerBackend','qwen',owner);
+    setDraft('imagePreset','none',owner);
+  }else if(owner==='image'){
+    d.branch='1';
+    d.writerBackend='qwen';
+    setDraft('branch','1',owner);
+    setDraft('writerBackend','qwen',owner);
+  }
+  d.imageSheetMethod=d.imageSheetMethod||'한 장으로 생성';
+  d.imageSheetQuality=d.imageSheetQuality||'20스텝';
+  // Three-panel sheet is landscape; switch away from the H3 portrait default on first enter.
+  if(entering&&String(d.canvasRatio||'').includes('9:16')){
+    d.canvasRatio='16:9 (Landscape)';
+    setDraft('canvasRatio',d.canvasRatio,owner);
+  }
+  return true;
+}
 function h3SheetJobDraft(d){
   // Character-sheet generation shares Krea's sheet sampler/graph; keep H3 UI draft fields.
-  // Force graph-side QwenVL (writerBackend qwen): H3 defaults to gemma4, and client Gemma
-  // enrich requires a scene prompt — sheet gen leaves that empty and never reached /prompt.
+  // Identity defaults: photo branch, Qwen graph writer, no Gemma enrich gate, wide canvas.
+  applySheetIdentityDefaults(d,'image_h3');
   const job={
     ...defaults('image'),
     branch:'1',
@@ -322,7 +355,7 @@ function h3SheetJobDraft(d){
     refCount:'1',
     imageSheetMethod:d.imageSheetMethod||'한 장으로 생성',
     imageSheetQuality:d.imageSheetQuality||'20스텝',
-    canvasRatio:d.canvasRatio||'9:16 (Portrait)',
+    canvasRatio:d.canvasRatio||'16:9 (Landscape)',
     megapixels:d.megapixels??1.5,
     seed:d.seed,
     seedPolicy:d.seedPolicy||'random',
@@ -1209,14 +1242,15 @@ function imageH3PictureNotes(d){
 function imageH3Controls(p,d){
   d.branch=d.branch==='text'?'text':'ref';
   syncH3PhotoPreset(d);
+  // Text-only cannot build an identity sheet — leave sheet/scene presets before locking identity defaults.
+  if(d.branch==='text'&&(d.preset===presets[0]||d.preset===presets[1])){
+    d.preset=presets[4];syncH3PhotoPreset(d);setDraft('preset',d.preset,'image_h3');setDraft('imagePreset',d.imagePreset,'image_h3');
+  }
+  applySheetIdentityDefaults(d,'image_h3');
   const sheetGen=d.preset===presets[0];
-  if(sheetGen&&d.branch==='text'){d.branch='ref';setDraft('branch','ref','image_h3')}
   segment(p,'branch',[['text','글로 장면 묘사'],['ref','시트·참조로 생성']]);
   if(d.branch==='text'){
     p.append(el('p','참조 이미지 없이 텍스트만으로 H3 이미지를 생성합니다(Krea 「글로 장면 묘사」와 같은 경로). 해상도는 아래 비율·메가픽셀을 씁니다.','hint'));
-    // Sheet→scene needs a sheet; nudge text mode toward none/pov/iphone.
-    if(d.preset===presets[1]){d.preset=presets[4];syncH3PhotoPreset(d);setDraft('preset',d.preset,'image_h3');setDraft('imagePreset',d.imagePreset,'image_h3')}
-    if(d.preset===presets[0]){d.preset=presets[4];syncH3PhotoPreset(d);setDraft('preset',d.preset,'image_h3');setDraft('imagePreset',d.imagePreset,'image_h3')}
   }else{
     media(p,'sheet',sheetGen?'참조 사진 · 시트 생성용':'캐릭터 시트 · Picture 1','image');
     p.append(el('p',sheetGen
@@ -1232,7 +1266,7 @@ function imageH3Controls(p,d){
     select(p,'imageSheetMethod','시트 생성 방식',['한 장으로 생성','세 시점 따로 생성'],true);
     select(p,'imageSheetQuality','캐릭터 시트 생성 품질',['20스텝','20+12스텝'],true);
     p.append(el('p',sheetFramingHint(d.imageSheetMethod||'한 장으로 생성'),'hint'));
-    p.append(el('p','이 프리셋은 Krea 시트 생성 경로로 새 캐릭터 시트를 그립니다. 생성 후 H3 장면 프리셋에서 시트로 쓰세요.','hint'));
+    p.append(el('p','시트 프리셋이면 참조 사진·정체성 고정(얼굴·의상)이 자동으로 켜집니다. 별도 강도 조절은 필요 없습니다. 생성 후 H3 장면 프리셋에서 시트로 쓰세요.','hint'));
   }
   if(d.branch==='ref'&&d.preset===presets[1])p.append(el('p','시트 PNG를 Picture 1에 넣고, 장면 설명에 새 행동·배경을 적으세요. 시트 배치는 버리고 한 장짜리 장면으로 그립니다.','hint'));
   if(d.preset===presets[2])p.append(el('p','촬영자 눈높이 1인칭. 손·팔·전방만 묘사하고 촬영자 얼굴/전신은 넣지 마세요.','hint'));
@@ -1471,6 +1505,7 @@ function seedControls(p){
 }
 function imageRuleId(d){return (d.branch==='0'?32:34)+Number(d.instructionMode)}
 function imagePromptControls(p,d){
+  applySheetIdentityDefaults(d,'image');
   const textMode=d.branch==='0',id=imageRuleId(d);
   segment(p,'branch',[['0','글로 장면 묘사'],['1','참조 사진을 보고 묘사']]);
   if(!textMode){
@@ -1490,7 +1525,7 @@ function imagePromptControls(p,d){
     select(p,'imageSheetMethod','시트 생성 방식',['한 장으로 생성','세 시점 따로 생성'],true);
     select(p,'imageSheetQuality','캐릭터 시트 생성 품질',['20스텝','20+12스텝'],true);
     p.append(el('p',sheetFramingHint(d.imageSheetMethod),'hint'));
-    p.append(el('p','이 프리셋은 새 캐릭터 시트를 그립니다. 참조에 시트를 넣으면 정체성만 읽고 레이아웃은 다시 만듭니다.',
+    p.append(el('p','시트 프리셋이면 참조 모드·정체성 고정이 자동 적용됩니다. 참조 사진의 얼굴·의상을 맞추고 스튜디오 시트 레이아웃만 새로 만듭니다.',
     'hint'));
   }
   field(p,'prompt','장면 설명 · 자연스럽게 구체화','area',{placeholder:'예: 퇴근길 지하철에 앉아 있다. 지친 표정과 어깨 자세는 자연스럽게.'});
@@ -1781,9 +1816,12 @@ function graphFor(k,d){
       if(d['strength'+id]!==undefined)n(id).strength_model=+d['strength'+id];
     }
     sanitizeMissingLoras(g,loraSlots(k));
-    if(d.branch==='1'){
+    const sheetIdentity=d.preset===presets[0]&&g[7]?.class_type==='KreaSheetKSampler';
+    // Sheet preset always needs the photo branch + sampler.reference (identity edit).
+    if(sheetIdentity)n(19).index=1;
+    if(d.branch==='1'||sheetIdentity){
       const files=filledKreaRefs(d);
-      if(!files.length)throw Error('참조 사진을 한 장 이상 넣으세요.');
+      if(!files.length)throw Error(sheetIdentity?'캐릭터 시트는 참조 사진이 필요합니다.':'참조 사진을 한 장 이상 넣으세요.');
       n(12).image=files[0];
       g[12]._meta={title:'참조 사진 1'};
       let last=['12',0];
@@ -1798,7 +1836,8 @@ function graphFor(k,d){
         const note='\nReference photos are numbered 1–'+files.length+' in upload order (empty slots skipped). When the user says photo N, 사진 N, or N번, use that numbered reference.';
         for(const id of [34,35])n(id).value=(d['rule'+id]||n(id).value||'')+note;
       }
-    }
+      if(sheetIdentity)n(7).reference=['12',0];
+    }else if(g[7]?.class_type==='KreaSheetKSampler'&&'reference' in n(7))delete n(7).reference;
     return g;
   }else if(k==='video'){
     const ref=d.branch==='ref',pov=ref&&d.pov==='on';
@@ -2237,7 +2276,12 @@ async function submitStudio(preview=false){
     return;
   }
   if(k==='edit'&&!d.image){message('편집할 이미지를 선택하세요.');return}
+  if(k==='image'&&d.preset===presets[0]){
+    applySheetIdentityDefaults(d,'image');
+    if(!filledKreaRefs(d).length){message('시트 생성용 참조 사진을 선택하세요.');return}
+  }
   if(k==='image_h3'&&d.preset===presets[0]){
+    applySheetIdentityDefaults(d,'image_h3');
     if(!(d.sheet||d.image)){message('시트 생성용 참조 사진을 선택하세요.');return}
     if(!configs.image){
       try{configs.image=await api('/mobile/config/image')}

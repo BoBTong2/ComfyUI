@@ -40,6 +40,14 @@ SHEET_REFERENCE_CLAUSE = (
     "studio backdrop and demonstration poses. Describe that person performing the requested "
     "action in the new setting. If it is a single photograph, retain details compatible with the request."
 )
+# Sheet *generation* from a normal photo: extract identity; do not restage into a new scene.
+SHEET_BUILD_CLAUSE = (
+    "\nThe attached image is a photograph of ONE person used as the identity source for a studio character sheet. "
+    "Preserve their exact face (age, face shape, eyes, nose, lips, skin tone), hair (color, length, style, parting) "
+    "and every visible clothing item (type, color, material, fit, footwear, accessories, jewelry). "
+    "Do not invent a different person, hair color, or wardrobe. Pose may become upright standing studio views; "
+    "appearance and outfit must stay the same."
+)
 
 
 class KreaCompositionPreset:
@@ -70,9 +78,10 @@ class KreaCompositionPreset:
         if preset == SHEET:
             if sheet_method == SINGLE:
                 layout = SINGLE_LAYOUT
-            shared = ("\nDescribe the single subject for a studio character reference in English. Preserve the "
-                      "specified identity, appearance, hair, clothing, colors and accessories. The renderer "
-                      "supplies the camera layout. Write only the character description.")
+            shared = ("\nDescribe the single subject for a studio character reference in English. "
+                      "Faithfully preserve facial identity and every visible clothing color and accessory from the reference photograph. "
+                      "Do not change hair color, face, age or outfit. The renderer supplies standing studio poses and a grey backdrop. "
+                      "Write only the character description.")
         elif preset == SHEET_SCENE:
             shared = ("\nRestage the person from the character-sheet reference into the user's requested action and setting. "
                       "Preserve facial identity from the face close-up and body, clothing and accessories from the full-body views. "
@@ -81,7 +90,7 @@ class KreaCompositionPreset:
                       "Do not describe a reference sheet.")
         if scene_request.strip():
             shared += "\nUser's scene direction (translate faithfully to English): " + scene_request.strip()
-        photo = photo_instruction + SHEET_REFERENCE_CLAUSE
+        photo = photo_instruction + (SHEET_BUILD_CLAUSE if preset == SHEET else SHEET_REFERENCE_CLAUSE)
         return layout + " ", text_instruction + shared, photo + shared
 
 
@@ -161,13 +170,20 @@ class KreaSheetKSampler:
             "sheet_quality": (["20스텝", "20+12스텝"], {"display_name": "캐릭터 시트 생성 품질",
                 "tooltip": "사진 프리셋이 캐릭터 시트일 때 적용합니다. 20+12는 1.5배 확대 후 디노이즈 0.15로 보정합니다."}),
         })
-        inputs["optional"] = {"clip": ("CLIP",)}
+        inputs["optional"] = {"clip": ("CLIP",), "reference": ("IMAGE",)}
         return inputs
 
     def sample(self, model, seed, steps, cfg, sampler_name, scheduler, positive, negative,
-               latent_image, layout, vae, sheet_quality, denoise=1.0, clip=None):
+               latent_image, layout, vae, sheet_quality, denoise=1.0, clip=None, reference=None):
         import nodes
         sampler = nodes.KSampler()
+        sheet_layout = layout.strip() in (SINGLE_LAYOUT, LAYOUTS[SHEET])
+        # With a photo reference, always build the three-panel sheet via identity edit — text-only
+        # SINGLE_LAYOUT was inventing a different face/outfit from the QwenVL paraphrase.
+        if sheet_layout and reference is not None:
+            if clip is None:
+                raise ValueError("캐릭터 시트의 세 시점을 그리려면 새로 저장된 Krea 2 워크플로우를 다시 열어 주세요.")
+            return self.sheet(model, clip, vae, positive, negative, latent_image, seed, sheet_quality, reference)
         if layout.strip() == SINGLE_LAYOUT:
             def draw(source, count, strength):
                 return sampler.sample(model, seed, count, 1.0, "euler", "simple", positive, negative, source, strength)
@@ -183,10 +199,10 @@ class KreaSheetKSampler:
                                   positive, negative, latent_image, denoise)
         if clip is None:
             raise ValueError("캐릭터 시트의 세 시점을 그리려면 새로 저장된 Krea 2 워크플로우를 다시 열어 주세요.")
-        return self.sheet(model, clip, vae, positive, negative, latent_image, seed, sheet_quality)
+        return self.sheet(model, clip, vae, positive, negative, latent_image, seed, sheet_quality, reference)
 
     @staticmethod
-    def sheet(model, clip, vae, positive, negative, latent_image, seed, quality):
+    def sheet(model, clip, vae, positive, negative, latent_image, seed, quality, reference=None):
         from character_sheet_framing import STANDING_POSE
         import nodes
         import numpy as np
@@ -196,7 +212,7 @@ class KreaSheetKSampler:
         samples = latent_image["samples"]
         if samples.shape[0] > 1:
             results = [KreaSheetKSampler.sheet(model, clip, vae, positive, negative,
-                       {"samples": sample.unsqueeze(0)}, (seed + 3*i) % (2**64), quality)[0]["samples"]
+                       {"samples": sample.unsqueeze(0)}, (seed + 3*i) % (2**64), quality, reference)[0]["samples"]
                        for i, sample in enumerate(samples)]
             return ({"samples": torch.cat(results)},)
         h, w = [side * 8 for side in samples.shape[-2:]]
@@ -219,25 +235,60 @@ class KreaSheetKSampler:
                 return draw(latent, 12, 0.15)
             return pixels
 
-        empty = nodes.EmptyLatentImage().generate(*body_size, 1)[0]
-        front = render(model, positive, negative, empty, seed)
-        portrait_plan = nodes.NODE_CLASS_MAPPINGS["H3SheetPortraitPlan"]()
-        # The full-body shot is centered. Search its upper half to retain small facial landmarks.
-        upper = front[:, :front.shape[1] // 2]
-        head, _ = portrait_plan.prepare(upper, 0, portrait_plan.PROMPT)
-        head["dims"] = (head_side, head_side)
-        back = {"refs": [front], "dims": body_size, "restage_person": True,
-                "prompt": "Turn the same person completely away from the camera. A single full-length photograph "
-                          "taken directly behind them. Show the back of their head, the back of the same outfit "
-                          "and the heels of both shoes. Their face is hidden. Center the standing figure from "
-                          "head to toe with clear margins on a plain light grey studio backdrop. " + STANDING_POSE}
         def edit(plan, offset):
             encoder = nodes.NODE_CLASS_MAPPINGS["StoryImageConditioning"]()
             patched, pos, neg, latent, _ = encoder.encode(plan, "Krea 2 Turbo", model, clip, vae)
             return render(patched, pos, neg, latent, (seed + offset) % (2**64))
 
-        portrait = edit(head, 1)
-        rear = edit(back, 2)
+        identity = reference[..., :3] if reference is not None else None
+        if identity is not None:
+            # Front / portrait / back restage from the uploaded photo. edit_strength keeps the
+            # reference latent as the start so face/outfit do not drift to a text paraphrase.
+            portrait_plan = nodes.NODE_CLASS_MAPPINGS["H3SheetPortraitPlan"]()
+            head, _subject = portrait_plan.prepare(
+                identity, 0,
+                portrait_plan.PROMPT +
+                " Keep the exact face from the reference crop. Preserve the same shirt collar openness, "
+                "buttoning, earrings and hair parting. Do not invent a different person.")
+            head["dims"] = (head_side, head_side)
+            head["edit_strength"] = 0.65
+            face = head["refs"][0]
+            body_refs = [identity, face]
+            front = edit({
+                "refs": body_refs, "dims": body_size, "restage_person": True,
+                "edit_strength": 0.88,
+                "prompt": ("A single full-length studio photograph of the exact person in the references, "
+                           "standing straight toward the camera on a plain light grey backdrop. "
+                           "Use reference two for the face. Preserve hair, and the same clothing, colors, "
+                           "footwear, jewelry and accessories from reference one, including how open the shirt is. "
+                           "Center the figure from crown to soles with clear margins. " + STANDING_POSE),
+            }, 0)
+            portrait = edit(head, 1)
+            rear = edit({
+                "refs": body_refs, "dims": body_size, "restage_person": True,
+                "edit_strength": 0.92,
+                "prompt": ("Turn the exact person in the references completely away from the camera. "
+                           "A single full-length photograph taken directly behind them. Show the back of their head, "
+                           "the back of the same outfit and the heels of both shoes. Their face is hidden. "
+                           "Center the standing figure from head to toe with clear margins on a plain light grey "
+                           "studio backdrop. Preserve hair color/style and every clothing detail. " + STANDING_POSE),
+            }, 2)
+        else:
+            empty = nodes.EmptyLatentImage().generate(*body_size, 1)[0]
+            front = render(model, positive, negative, empty, seed)
+            portrait_plan = nodes.NODE_CLASS_MAPPINGS["H3SheetPortraitPlan"]()
+            # The full-body shot is centered. Search its upper half to retain small facial landmarks.
+            upper = front[:, :front.shape[1] // 2]
+            head, _ = portrait_plan.prepare(upper, 0, portrait_plan.PROMPT)
+            head["dims"] = (head_side, head_side)
+            portrait = edit(head, 1)
+            rear = edit({
+                "refs": [front], "dims": body_size, "restage_person": True,
+                "prompt": ("Turn the same person completely away from the camera. A single full-length photograph "
+                           "taken directly behind them. Show the back of their head, the back of the same outfit "
+                           "and the heels of both shoes. Their face is hidden. Center the standing figure from "
+                           "head to toe with clear margins on a plain light grey studio backdrop. " + STANDING_POSE),
+            }, 2)
         if detail:
             w, h = w * 3 // 2, h * 3 // 2
         canvas = Image.new("RGB", (w, h), (210, 210, 210))
