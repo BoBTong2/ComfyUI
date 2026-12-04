@@ -491,8 +491,8 @@
     "61": {
       "class_type": "LoraLoaderModelOnly",
       "inputs": {
-        "lora_name": "refusal_reduction_v2_full_rank.safetensors",
-        "strength_model": 0.7,
+        "lora_name": "ultra_real_krea2_v2.safetensors",
+        "strength_model": 0,
         "model": [
           "60",
           0

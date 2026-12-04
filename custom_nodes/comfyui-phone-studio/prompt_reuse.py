@@ -54,6 +54,11 @@ def attach_cache(payload):
         return payload
     graph = payload.get("prompt", {})
     try:
+        # Character-sheet graphs must keep KreaSheetTextEncode (layout). Rewriting to
+        # CLIPTextEncode drops panel layout and can produce broken sheet composites.
+        preset = str(graph.get("64", {}).get("inputs", {}).get("preset", ""))
+        if preset.startswith("캐릭터 시트"):
+            return payload
         identity, branch = signature(graph)
     except (KeyError, TypeError, ValueError):
         return payload

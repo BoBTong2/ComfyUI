@@ -1091,6 +1091,39 @@ function loraSlots(k,pov=false){
   if(k==='edit')return [];
   return k==='image'?[60,61,62,63]:k==='image_h3'?[10,11,12,13]:k==='extend'?[24,51,52,53]:pov?[33]:[14,15,16,17];
 }
+async function ensureLoraChoices(){
+  if(loras.length)return loras;
+  const inputs=(await api('/object_info/LoraLoaderModelOnly')).LoraLoaderModelOnly.input.required;
+  loras=Array.isArray(inputs.lora_name[0])?inputs.lora_name[0]:inputs.lora_name[1].options;
+  strengthLimits=inputs.strength_model[1];
+  return loras;
+}
+function sanitizeMissingLoras(g,ids){
+  // Missing LoRA names make validate_prompt drop dependent SaveImage targets while still
+  // returning HTTP 200 — sheet jobs then "complete" with English text only and no PNG.
+  if(!loras.length)return;
+  const fallback=loras[0];
+  for(const id of ids){
+    const node=g[String(id)];
+    if(!node||node.class_type!=='LoraLoaderModelOnly')continue;
+    const name=node.inputs.lora_name;
+    if(typeof name==='string'&&name&&!loras.includes(name)){
+      node.inputs.lora_name=fallback;
+      node.inputs.strength_model=0;
+    }
+  }
+}
+function promptTargetErrors(result,targets){
+  const want=new Set((targets||[]).map(String));
+  const msgs=[];
+  for(const [id,info] of Object.entries(result?.node_errors||{})){
+    const deps=(info.dependent_outputs||[]).map(String);
+    if(!deps.some(t=>want.has(t)))continue;
+    const first=(info.errors||[])[0];
+    msgs.push(first?.details||first?.message||('노드 '+id+' 설정 오류'));
+  }
+  return msgs;
+}
 function imageEngineToggle(p){
   const box=el('div',undefined,'segments');
   const current=mode==='image_h3'?'h3':'krea2';
@@ -1727,6 +1760,7 @@ function graphFor(k,d){
       if(d['lora'+id])n(id).lora_name=d['lora'+id];
       if(d['strength'+id]!==undefined)n(id).strength_model=+d['strength'+id];
     }
+    sanitizeMissingLoras(g,loraSlots(k));
     return g;
   }
   if(k==='image'){
@@ -1742,6 +1776,11 @@ function graphFor(k,d){
       n(10).enhancement_style=d.writingStyle==='faithful'?'📝 Enhance':'📝 Detailed Visual';
     for(const id of [32,33,34,35])n(id).value=d['rule'+id];
     n(5).text=d.negative;n(28).index=Number(d.rebalance);n(26).mode=d.upscale;n(45).mode=d.qualityTier;
+    for(const id of loraSlots(k)){
+      if(d['lora'+id])n(id).lora_name=d['lora'+id];
+      if(d['strength'+id]!==undefined)n(id).strength_model=+d['strength'+id];
+    }
+    sanitizeMissingLoras(g,loraSlots(k));
     if(d.branch==='1'){
       const files=filledKreaRefs(d);
       if(!files.length)throw Error('참조 사진을 한 장 이상 넣으세요.');
@@ -1760,6 +1799,7 @@ function graphFor(k,d){
         for(const id of [34,35])n(id).value=(d['rule'+id]||n(id).value||'')+note;
       }
     }
+    return g;
   }else if(k==='video'){
     const ref=d.branch==='ref',pov=ref&&d.pov==='on';
     const frameUse=d.frameUse||'first';
@@ -1796,9 +1836,11 @@ function graphFor(k,d){
     if(d.restore==='2')n(44).image=need(d.manual,'첫 프레임');
     Object.assign(n(43),{'눈썹 결':+d.brow,'피부톤':+d.skin});
   }
-  for(const id of loraSlots(k,k==='video'&&d.branch==='ref'&&d.pov==='on')){
+  const slots=loraSlots(k,k==='video'&&d.branch==='ref'&&d.pov==='on');
+  for(const id of slots){
     if(d['lora'+id])n(id).lora_name=d['lora'+id];if(d['strength'+id]!==undefined)n(id).strength_model=+d['strength'+id];
   }
+  sanitizeMissingLoras(g,slots);
   return g;
 }
 async function writerFormat(target,snapshot){
@@ -2105,6 +2147,7 @@ async function runStudioQueuedJob(item){
     }
     if(item.cancel)throw Object.assign(Error('준비를 취소했습니다.'),{cancelled:true});
     setPrepStatus(job,'prompt','생성 대기열에 넣는 중…');
+    if(k==='image'||k==='image_h3'||k==='video'||k==='extend')await ensureLoraChoices();
     const brief=d.prompt||(k==='image'&&(d.fixedConditions||d.image))||(k==='image_h3'&&d.sheet)||'';
     const eng=d.editEngine||editEngine();
     const targets=k==='image'?(preview?['65']:['9','65']):k==='image_h3'?['9']:k==='edit'?[EDIT_ENGINES[eng].save]:k==='tools'?['192']:({video:['29'],extend:['14','37','39']})[k];
@@ -2113,10 +2156,13 @@ async function runStudioQueuedJob(item){
     if((k==='video'||k==='extend')&&d.queueWriter)await attachQueuedWriter(graph,k,d);
     applyProjectOutputPrefix(graph);
     const extra={phone_studio_brief:String(brief||'').trim().slice(0,100),
-      ...(k==='image'?{phone_studio_prompt_reuse:true}:{}),
+      // Sheet jobs need KreaSheetTextEncode+layout; prompt-reuse rewrites node 4 to plain CLIPTextEncode.
+      ...(k==='image'&&d.preset!==presets[0]?{phone_studio_prompt_reuse:true}:{}),
       ...(k==='edit'?{phone_studio_edit_engine:eng,phone_studio_edit_english:(d.english||'').slice(0,200)}:{})};
     const result=await api('/prompt',{method:'POST',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(60000),
       body:JSON.stringify({prompt:graph,client_id:uuid(),extra_data:extra,partial_execution_targets:targets})});
+    const blocked=promptTargetErrors(result,targets);
+    if(blocked.length)throw Error('생성 출력 노드가 제외됐습니다. '+blocked.join(' · '));
     if(job){
       job.id=result.prompt_id;job.status='대기 중';job.prep=null;job.english=k==='edit'?d.english:job.english;
       job.brief=String(brief||'').trim().slice(0,100);
