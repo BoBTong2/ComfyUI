@@ -34,6 +34,16 @@ SHEET_BACKDROP = (
     "Pure white seamless studio backdrop and floor (#FFFFFF), even soft light, no grey sweep, no props, no lettering. "
 )
 
+# Shared identity/wardrobe lock for sheet body panels — no garment-category hardcoding.
+WARDROBE_IDENTITY = (
+    "Lock identity and wardrobe to the references. From the clothing/body reference: copy every visible "
+    "garment category, cut, hem length, fit, fabric, color, how open or closed the top is, footwear "
+    "silhouette, and every worn accessory (earrings, watch, jewelry, bags) exactly — do not invent a "
+    "different lower garment or change hem length. From the face reference: match facial identity, open "
+    "eyes looking into the lens, hair length and parting. Restage only pose and camera onto a standing "
+    "studio portrait; keep wardrobe and identity locked. "
+)
+
 
 def _chin(panel):
     width, height = panel.size

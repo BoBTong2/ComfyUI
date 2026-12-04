@@ -269,8 +269,8 @@ class KreaSheetKSampler:
             "Relaxed mouth, natural skin texture. "
             + FRONT_FACING + SHEET_BACKDROP +
             "Preserve facial proportions, eye shape and spacing, nose, lips, complexion, hairstyle length and "
-            "parting, age, earrings and collar. Do not copy closed eyes, a tilted head or invent a ponytail. "
-            "One person, no text."
+            "parting, age, collar, and every visible earring or facial accessory. Do not copy closed eyes, a "
+            "tilted head or invent a ponytail. One person, no text."
         )
         model = nodes.NODE_CLASS_MAPPINGS["DirectImageDiffusionLoader"]().load_model(
             "qwen-image-2.1-UC-BF16.gguf", "default")[0]
@@ -340,9 +340,9 @@ class KreaSheetKSampler:
             head, subject = portrait_plan.prepare(
                 identity, 0,
                 portrait_plan.PROMPT + " " + NEUTRAL_EXPRESSION +
-                " Keep the exact face shape, age, skin, nose, lips, earrings and hair length/parting. "
-                "Do not put the hair in a ponytail unless the reference already shows one. "
-                "Both eyes must be open and looking into the lens.")
+                " Keep the exact face shape, age, skin, nose, lips, hair length/parting, and every visible "
+                "earring or facial accessory. Do not put the hair in a ponytail unless the reference already "
+                "shows one. Both eyes must be open and looking into the lens.")
             face_crop = head["refs"][0]
             open_portrait = KreaSheetKSampler.whiten_studio(
                 KreaSheetKSampler.open_eye_portrait(face_crop, head_side, seed))
@@ -351,11 +351,11 @@ class KreaSheetKSampler:
             body_pil = body if isinstance(body, Image.Image) else KreaSheetKSampler._panel_to_pil(identity)
             front_plan, back_plan = nodes.NODE_CLASS_MAPPINGS["H3SheetBodyPlans"]().prepare(
                 (face_pil, body_pil.convert("RGB")), "세 시점 따로 생성")
+            # Keep BodyPlans edit_strength so wardrobe latent starts from clothing ref A.
             for plan in (front_plan, back_plan):
                 plan["dims"] = body_dims
-                plan.pop("edit_strength", None)  # empty latent — do not start from looking-down clothing pixels
-            front = KreaSheetKSampler.whiten_studio(edit(front_plan, 1, denoise=1.0))
-            back = KreaSheetKSampler.whiten_studio(edit(back_plan, 2, denoise=1.0))
+            front = KreaSheetKSampler.whiten_studio(edit(front_plan, 1))
+            back = KreaSheetKSampler.whiten_studio(edit(back_plan, 2))
             front_pil = KreaSheetKSampler._panel_to_pil(front)
             back_pil = KreaSheetKSampler._panel_to_pil(back)
             front_pil, back_pil = match_body_views(front_pil, back_pil, hide_front_face=False)

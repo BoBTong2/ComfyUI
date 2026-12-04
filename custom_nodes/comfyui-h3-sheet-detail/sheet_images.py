@@ -5,7 +5,9 @@ import numpy as np
 import torch
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
 import folder_paths
-from character_sheet_framing import FRONT_FACING, NEUTRAL_EXPRESSION, SHEET_BACKDROP, STANDING_POSE
+from character_sheet_framing import (
+    FRONT_FACING, NEUTRAL_EXPRESSION, SHEET_BACKDROP, STANDING_POSE, WARDROBE_IDENTITY,
+)
 from .panel_layout import center_body
 
 SINGLE = "한 장으로 생성"
@@ -156,7 +158,8 @@ class PortraitPlan:
               "straight into the lens, even soft light and a pure white seamless background. "
               + NEUTRAL_EXPRESSION +
               "Include the whole head, hairline, chin and a little of the shirt collar. "
-              "Preserve facial proportions, eye shape and spacing, nose, lips, complexion, hairstyle and age. "
+              "Preserve facial proportions, eye shape and spacing, nose, lips, complexion, hairstyle, age, "
+              "and every visible earring or facial accessory from the reference. "
               "Do not copy closed eyes, downward gaze or a tilted head from the source photo. "
               "Center the midpoint between the eyes and the bridge of the nose on the vertical centerline "
               "of this square portrait. Face straight forward with balanced space on both sides of the head. "
@@ -219,7 +222,7 @@ class BodyPlans:
     def prepare(self,subject,sheet_method=SPLIT):
         face,body=subject
         if body is None:raise ValueError("전신을 생성할 수 있는 인물 참조가 없습니다.")
-        person=tensor(ImageOps.pad(body,(512,768),method=Image.Resampling.LANCZOS,color=(255,255,255)))
+        clothing=ImageOps.contain(body,(512,768),method=Image.Resampling.LANCZOS)
         if sheet_method==SINGLE:
             prompt=("Turn the three placeholders in the first reference into three studio photographs of the one person "
                     "in the second reference. Preserve the positions and scale of these three subjects across one canvas: "
@@ -229,7 +232,7 @@ class BodyPlans:
                     "exposure with continuous neck lighting (do not paste the left headshot onto the body); "
                     "on the right, a full-length photograph "
                     "from directly behind: nape, back of outfit and heels visible, head turned directly away. "
-                    + STANDING_POSE + FRONT_FACING + SHEET_BACKDROP +
+                    + STANDING_POSE + FRONT_FACING + SHEET_BACKDROP + WARDROBE_IDENTITY +
                     "Photograph both standing views head to toe at identical scale "
                     "and camera distance. Align both crowns, shoulders and soles. Center each view in its third with floor below the shoes. "
                     "Keep the same hairstyle, build, garment cut, hem length and colors in every view. "
@@ -239,14 +242,15 @@ class BodyPlans:
                     "No other subjects, lettering, borders or props.")
             references=Image.new("RGB",(1024,768),(255,255,255))
             references.paste(ImageOps.fit(face,(512,512)),(0,128))
-            clothing=ImageOps.contain(body,(512,768),method=Image.Resampling.LANCZOS)
             references.paste(clothing,(512+(512-clothing.width)//2,(768-clothing.height)//2))
             return {"refs":[tensor(three_view_layout()),tensor(references)],"prompt":prompt,"dims":(1536,768),
                     "layout_reference":True,"edit_strength":0.90},None
-        # Clothing as A (wardrobe), open-eye face as B (identity). No edit_strength → empty latent
-        # so looking-down source pixels are not the noise start, while outfit stays anchored.
+        # Clothing as A (wardrobe + latent start), open-eye face as B (identity).
+        # High edit_strength keeps garment category/hem/accessories; restage_person + prompt free the pose.
+        wardrobe_board=Image.new("RGB",(512,768),(255,255,255))
+        wardrobe_board.paste(clothing,((512-clothing.width)//2,(768-clothing.height)//2))
         face_board=tensor(ImageOps.pad(face,(512,768),method=Image.Resampling.LANCZOS,color=(255,255,255)))
-        refs=[person,face_board]
+        refs=[tensor(wardrobe_board),face_board]
         plans=[]
         for direction, face_bits in (
             ("facing straight forward in a natural standing portrait from crown to soles",
@@ -258,14 +262,14 @@ class BodyPlans:
              "Keep the same loose hair length and parting as the front view — no new ponytail. "),
         ):
             prompt=(f"Create one new pure-white studio photograph of this person standing naturally, {direction}. "
-                    + STANDING_POSE + face_bits + SHEET_BACKDROP +
-                    "Match exact wardrobe, build and colors to reference one — one skirt OR trousers, never both, "
-                    "including shirt openness and shoes. Match facial identity and open-eyed hair to reference two. "
+                    + STANDING_POSE + face_bits + SHEET_BACKDROP + WARDROBE_IDENTITY +
+                    "Reference one is the clothing/body photograph; reference two is the open-eye face. "
                     "Do not copy a seated pose, downward chin or closed eyes from either reference. "
                     "Center the torso on the vertical midline of this single panel. Leave equal clear space "
                     "beside each arm. Pull the camera back to show the entire crown and both shoes. Leave clearly "
                     "visible empty studio wall above the hair and floor below the feet.")
-            plans.append({"refs":refs,"prompt":prompt,"dims":(512,768),"restage_person":True})
+            plans.append({"refs":refs,"prompt":prompt,"dims":(512,768),"restage_person":True,
+                          "edit_strength":0.90})
         return tuple(plans)
 
 
