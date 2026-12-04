@@ -379,7 +379,7 @@ const newSheet='영상에서 시트 전체 새로 생성';
 const subjects=[[0,'자동'],[-1,'자동 · 여성'],[-2,'자동 · 남성'],[-3,'두 명 모두'],
   ...Array.from({length:8},(_,i)=>[i+1,'왼쪽부터 '+(i+1)+'번'])];
 const subjectCode=value=>subjects.find(([id,title])=>String(id)===String(value)||title===value)?.[0]??0;
-function isSheetGenerateChoice(val){return val===redrawPortrait||val===newSheet}
+function isSheetGenerateChoice(val){return val===redrawPortrait||val===newSheet||val===autoSheet}
 function isAttachedSheet(val){return !!(val&&!isSheetGenerateChoice(val))}
 function extendSheetSlots(d){return Number(d.person)===-3?['sheet','sheetB']:['sheet']}
 function extendNeedsSheetGenerate(d){
@@ -511,8 +511,12 @@ function selectMedia(owner,name,value,label){
     if(previous)drafts[owner][previous]=selectedSource(drafts[owner],name,previous);
   }
   if(owner==='extend'&&name==='video'&&drafts[owner].video!==value){
-    drafts.extend.sheet='';delete drafts.extend.sheetSelectedFile;
-    drafts.extend.sheetB='';delete drafts.extend.sheetBSelectedFile;
+    // Keep real attached sheet files; only drop AUTO / generate placeholders.
+    for(const key of ['sheet','sheetB']){
+      if(!isAttachedSheet(drafts.extend[key])){
+        drafts.extend[key]='';delete drafts.extend[key+'SelectedFile'];
+      }
+    }
   }
   drafts[owner][name]=value;drafts[owner][name+'SelectedFile']={value,label};save();
   // Sheet attach/clear toggles generation controls — full redraw, not just the media tile.
@@ -1638,9 +1642,10 @@ async function refreshSheetLibrary(){
     for(const file of new Set([...data.sheets,...(d[key]&&![redrawPortrait,newSheet].includes(d[key])?[d[key]]:[])]))picker.add(new Option(file.split('/').pop(),file));
     picker.value=d[key]||'';label.append(el('span',pair?(key==='sheet'?'왼쪽 인물 시트':'오른쪽 인물 시트'):'보관한 캐릭터 시트'),picker);host.append(label);
     picker.onchange=()=>{selectMedia('extend',key,picker.value,picker.selectedOptions[0].text);refreshMedia('extend',key)};
+    // Matched preview used to show a sheet while draft stayed empty → graph sent AUTO and regenerated.
     if(match&&!d[key]){
-      const img=el('img',undefined,'thumb');img.alt='이 영상에 연결된 시트';img.src=view(match);
-      host.append(img,el('span',match.split('/').pop(),'hint'));
+      selectMedia('extend',key,match,match.split('/').pop());
+      picker.value=match;
     }
     }
     media(host,'sheet',pair?'왼쪽 인물 시트 직접 선택':'캐릭터 시트 직접 선택 · 선택 사항','image');
@@ -2153,7 +2158,10 @@ function graphFor(k,d){
       n(28).images=['91',0];
     }
   }else{
-    n(1).file=need(d.video,'원본 영상');n(2).value=d.prompt;n(22).value=+d.speed;n(32).noise_seed=+d.seed;n(20).length=+d.length;n(48).value=+d.restore;
+    // Attached sheet + first-frame PNG: skip SeedVR (restore 1) so continue starts from the end frame image.
+    let restore=String(d.restore??'1');
+    if(isAttachedSheet(d.sheet)&&restore==='1')restore='2';
+    n(1).file=need(d.video,'원본 영상');n(2).value=d.prompt;n(22).value=+d.speed;n(32).noise_seed=+d.seed;n(20).length=+d.length;n(48).value=+restore;
     // Prefer an attached sheet file; AUTO/redraw/new only when no attach (may generate).
     const sheetChoice=d.withoutSheet?autoSheet:(d.sheet||autoSheet);
     Object.assign(n(41),{without_sheet:!!d.withoutSheet,sheet:sheetChoice});
@@ -2161,14 +2169,15 @@ function graphFor(k,d){
     if(g[101])n(101).method=d.sheetMethod||'한 장으로 생성';
     if(g[141]){
       n(57).value=subjects.find(([id])=>id===subjectCode(d.person))[1];
-      n(141).sheet=d.sheetB||autoSheet;
+      n(141).sheet=isAttachedSheet(d.sheetB)?d.sheetB:autoSheet;
+      if(isAttachedSheet(d.sheetB))n(141).without_sheet=false;
     }else{
       if(g[57])n(57).value=+d.person||0;
       n(41).person=n(43)['영상 인물 번호']=+d.person||0;
     }
     n(20).background=d.background||noBackground;
     Object.assign(n(20),filmingInputs(d));
-    if(d.restore==='2')n(44).image=need(d.manual,'첫 프레임');
+    if(restore==='2')n(44).image=need(d.manual,'첫 프레임');
     Object.assign(n(43),{'눈썹 결':+d.brow,'피부톤':+d.skin});
     forceExtendSheetQwen(g);
   }
@@ -2516,6 +2525,16 @@ async function runStudioQueuedJob(item){
       }
     }
     if(item.cancel)throw Object.assign(Error('준비를 취소했습니다.'),{cancelled:true});
+    if(k==='extend'&&isAttachedSheet(d.sheet)&&String(d.restore||'1')==='1'){
+      d.restore='2';
+      setDraft('restore','2','extend');
+    }
+    if(k==='extend'&&String(d.restore)==='2'&&!d.manual&&d.video){
+      setPrepStatus(job,'prompt','이어가기 첫 프레임 PNG를 준비하는 중…');
+      const frame=await post('/mobile/continuation-frame',{video:d.video});
+      if(!frame?.name)throw Error('이어갈 영상의 첫 프레임 PNG를 만들지 못했습니다.');
+      d.manual=frame.name;setDraft('manual',frame.name,'extend');
+    }
     setPrepStatus(job,'prompt','생성 대기열에 넣는 중…');
     if(k==='image'||k==='image_h3'||k==='video'||k==='extend')await ensureLoraChoices();
     const brief=d.prompt||(k==='image'&&(d.fixedConditions||d.image))||(k==='image_h3'&&d.sheet)||'';
