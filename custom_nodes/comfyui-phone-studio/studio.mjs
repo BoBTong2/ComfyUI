@@ -189,12 +189,15 @@ function refMaxFor(k=mode){
   return 1;
 }
 function filledToolsExtraRefs(d){
-  // sheet = ref_image_0 / identity. Extra UI slots 2..count → image / image2 → ref_image_1…
+  // sheet = ref_image_0 / identity. Extra UI slots 2..count → packed ref_image_1… (skip empty mid-slots).
   const files=[];
   const count=imageRefCount(d,REF_MAX.tools);
+  let packed=1;
   for(let picture=2;picture<=count;picture++){
     const file=d[imageRefKey(picture-1)];
-    if(file)files.push({picture,file,key:imageRefKey(picture-1),refIndex:picture-1});
+    if(!file)continue;
+    files.push({picture,file,key:imageRefKey(picture-1),refIndex:packed});
+    packed+=1;
   }
   return files;
 }
@@ -1269,10 +1272,12 @@ function writerRefControls(p,d,owner='writer'){
 }
 function writerRefNotes(d,owner='writer'){
   const notes=[],max=refMaxFor(owner),count=imageRefCount(d,max);
+  let packed=0;
   for(let i=1;i<=count;i++){
     const key=imageRefKey(i),file=d[key];
     if(!file)continue;
-    notes.push('Reference photo '+i+' · '+(d[key+'SelectedFile']?.label||file.split('/').pop()));
+    packed+=1;
+    notes.push('Reference photo '+packed+' · '+(d[key+'SelectedFile']?.label||file.split('/').pop()));
   }
   return notes;
 }
@@ -1602,8 +1607,11 @@ function editExtraRefControls(p,d){
     p.append(el('p','편집 대상 1장 + 추가 참조 최대 1장(합계 '+max+'). 두 장을 쓰면 위=장면·아래=인물. 빈 칸은 무시합니다.','hint'));
     return;
   }
-  for(let slot=2;slot<=count;slot++)media(p,imageRefKey(slot),'추가 참조 · '+(eng==='h3'?('<Picture '+slot+'>'):('image_'+slot)),'image',slot);
-  p.append(el('p','편집 대상이 1번입니다. 「참조 칸 추가」로 최대 '+max+'장까지 붙입니다. 빈 칸은 빼고 채운 순서대로 이어 붙습니다.','hint'));
+  for(let slot=2;slot<=count;slot++){
+    const label=eng==='h3'?('추가 참조 · 칸 '+slot+' · Picture 후보'):('추가 참조 · 칸 '+slot+' · image 후보');
+    media(p,imageRefKey(slot),label,'image',slot);
+  }
+  p.append(el('p','편집 대상이 1번입니다. 「참조 칸 추가」로 최대 '+max+'장까지 붙입니다. 빈 칸은 빼고 채운 순서대로 <Picture 2>/image_2…에 붙습니다.','hint'));
 }
 function editControls(p,d){
   editEngineToggle(p);
@@ -2343,7 +2351,11 @@ async function attachQueuedWriter(graph,k,d){
     if(!image&&d.video){
       try{image=(await post('/mobile/continuation-frame',{video:d.video})).name||''}catch{image=''}
     }
-    if(image&&mode==='T2VA')mode='I2VA';
+    // Match video queueWriter: attached sheet is Writer Picture 2 (identity), start frame is Picture 1.
+    if(isAttachedSheet(d.sheet))sheet=d.sheet;
+    else if(isAttachedSheet(d.sheetB))sheet=d.sheetB;
+    if(image&&sheet)mode='Reference';
+    else if(image&&mode==='T2VA')mode='I2VA';
   }
   if(!image)image=w.image||'';
   // Role labels for Writer: start = place/framing, sheet = identity only.
