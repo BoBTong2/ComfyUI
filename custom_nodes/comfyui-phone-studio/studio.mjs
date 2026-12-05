@@ -3296,12 +3296,27 @@ function rememberRetry(row,id){
   if(!row.kind||jobs.some(j=>j.id===id))return;
   jobs.unshift({id,k:row.kind,preview:row.preview,when:Date.now(),status:'대기 중'});jobs.splice(40);save();poll();
 }
+function isEnrichRetryPayload(payload){
+  const graph=payload?.prompt;
+  if(!graph||typeof graph!=='object')return false;
+  if(payload?.extra_data?.phone_studio_helper)return true;
+  const types=new Set(Object.values(graph).map(n=>n?.class_type).filter(Boolean));
+  if(!types.has('AILab_QwenVL_PromptEnhancer'))return false;
+  for(const save of ['SaveImage','SaveImageWebsocket','Krea2EditModelPatch','TextEncodeQwenImage21','MiniMaxH3ImageConditioning','PH3ImageConditioning'])
+    if(types.has(save))return false;
+  return true;
+}
 async function resumeJob(id){
   const feedback=t=>{if($('#queue-notice'))$('#queue-notice').textContent=t};
   try{
     const q=await api('/mobile/queue',{cache:'no-store'});
     const row=(await retrySnapshot(q)).find(j=>j.id===id&&!j.waiting&&j.phase==='ready');
     if(!row||!await changeRetry(id,'ready','sending')){feedback('이미 재개했거나 다음 작업이 시작됐습니다.');return}
+    if(isEnrichRetryPayload(row.payload)){
+      await changeRetry(id,'sending',null);
+      feedback('영문 정리용 작업은 재개하지 않습니다. 편집하기를 다시 눌러 주세요.');
+      return;
+    }
     let result;
     try{
       const response=await fetch('/prompt',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(row.payload)});
@@ -3435,6 +3450,12 @@ async function cancelJob(j,active=false){
     const own=jobs.find(job=>job.id===j.id),retryId=uuid();
     const kind=own?.k||({'Krea 2 이미지 생성':'image','H3 영상 생성':'video','H3 영상 이어가기':'extend'})[j.title];
     const payload={prompt:item[2],partial_execution_targets:item[4],extra_data:item[3],client_id:uuid(),prompt_id:retryId};
+    if(isEnrichRetryPayload(payload)){
+      feedback='영문 정리용 작업은 재개 목록에 넣지 않습니다. 편집하기를 다시 눌러 주세요.';
+      const accepted=active?(await post('/api/jobs/'+encodeURIComponent(j.id)+'/cancel',{})).cancelled:(await post('/mobile/queue/cancel',{id:j.id})).removed;
+      if(!accepted)feedback='작업이 이미 끝났거나 대기열에서 빠졌습니다.';
+      return;
+    }
     const row={...j,kind,preview:own?.preview??(kind==='image'&&item[4].length===1&&item[4][0]==='65'),
       allowed:[j.id,latest,...queue.queue_running.map(item=>item[1])],payload,retryId,phase:'requesting',updated:Date.now()};
     await retryRecords(store=>store.add(row),true);

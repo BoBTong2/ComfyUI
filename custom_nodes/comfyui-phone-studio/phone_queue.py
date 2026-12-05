@@ -29,12 +29,30 @@ def _sheet_qwen(graph):
     return False
 
 
-def is_helper_item(item):
-    """Qwen/Gemma enrich prompts are internal prep — not user-visible studio jobs."""
-    extra = item[3] if isinstance(item, (list, tuple)) and len(item) > 3 else {}
-    if not isinstance(extra, dict):
+def _graph_types(graph):
+    if not isinstance(graph, dict):
+        return set()
+    return {node.get("class_type") for node in graph.values() if isinstance(node, dict)}
+
+
+def is_enrich_graph(graph):
+    """Qwen enrich-only graphs output PreviewAny text — never a SaveImage edit result."""
+    types = _graph_types(graph)
+    if "AILab_QwenVL_PromptEnhancer" not in types:
         return False
-    return bool(extra.get("phone_studio_helper"))
+    return not types.intersection({
+        "SaveImage", "SaveImageWebsocket", "Krea2EditModelPatch",
+        "TextEncodeQwenImage21", "MiniMaxH3ImageConditioning", "PH3ImageConditioning",
+    })
+
+
+def is_helper_item(item):
+    """Qwen enrich prompts are internal prep — not user-visible studio jobs."""
+    extra = item[3] if isinstance(item, (list, tuple)) and len(item) > 3 else {}
+    graph = item[2] if isinstance(item, (list, tuple)) and len(item) > 2 else {}
+    if isinstance(extra, dict) and extra.get("phone_studio_helper"):
+        return True
+    return is_enrich_graph(graph)
 
 
 def describe(item):
@@ -168,6 +186,9 @@ def _job_row_from_history(prompt_id, history_item):
     extra = prompt_tuple[3] if len(prompt_tuple) > 3 and isinstance(prompt_tuple[3], dict) else {}
     graph = prompt_tuple[2] if len(prompt_tuple) > 2 and isinstance(prompt_tuple[2], dict) else {}
     outputs_ids = prompt_tuple[4] if len(prompt_tuple) > 4 else []
+    # History sync used to re-insert enrich PreviewAny rows that save_completed skipped.
+    if is_helper_item((0, prompt_id, graph, extra or {}, outputs_ids or [])):
+        return None
     title = describe((0, prompt_id, graph, extra, outputs_ids or [])).get("title") or "ComfyUI 작업"
     ended = job.get("execution_end_time") or job.get("create_time") or int(time.time() * 1000)
     create_time = job.get("create_time") or ended
@@ -351,6 +372,24 @@ def row_to_job(row):
     }
 
 
+def purge_enrich_results():
+    """Drop stale PreviewAny enrich rows that history sync re-inserted before the helper filter."""
+    with closing(results_db()) as db, db:
+        rows = db.execute(
+            """SELECT id, title, outputs_count, workflow_prompt_json, preview_json
+               FROM results WHERE status='completed'"""
+        ).fetchall()
+        for row in rows:
+            prompt_id, title, outputs_count, workflow_raw, preview_raw = row
+            graph = _decode_json(workflow_raw, {})
+            if is_enrich_graph(graph) or (
+                title == "PreviewAny" and not outputs_count
+                and isinstance(_decode_json(preview_raw, None), dict)
+                and (_decode_json(preview_raw, {}) or {}).get("mediaType") == "text"
+            ):
+                db.execute("DELETE FROM results WHERE id=?", (prompt_id,))
+
+
 def query_recent_results(days, limit, offset=0):
     days = days if days in ALLOWED_DAYS else 3
     limit = max(1, min(int(limit), 200))
@@ -358,26 +397,32 @@ def query_recent_results(days, limit, offset=0):
     since = int(time.time() * 1000) - days * DAY_MS
     with closing(results_db()) as db:
         db.row_factory = sqlite3.Row
-        total = db.execute(
-            "SELECT COUNT(*) FROM results WHERE ended >= ? AND status IN ('completed','failed')",
-            (since,),
-        ).fetchone()[0]
         rows = db.execute(
             """SELECT * FROM results
                WHERE ended >= ? AND status IN ('completed','failed')
-               ORDER BY ended DESC, id DESC
-               LIMIT ? OFFSET ?""",
-            (since, limit, offset),
+               ORDER BY ended DESC, id DESC""",
+            (since,),
         ).fetchall()
-    jobs = [row_to_job(row) for row in rows]
+    jobs = []
+    for row in rows:
+        job = row_to_job(row)
+        if is_enrich_graph(job.get("workflow_prompt")):
+            continue
+        if job.get("title") == "PreviewAny" and not job.get("outputs_count"):
+            preview = job.get("preview_output") or {}
+            if preview.get("mediaType") == "text":
+                continue
+        jobs.append(job)
+    total = len(jobs)
+    page = jobs[offset:offset + limit]
     return {
         "days": days,
-        "jobs": jobs,
+        "jobs": page,
         "pagination": {
             "offset": offset,
             "limit": limit,
             "total": total,
-            "has_more": offset + len(jobs) < total,
+            "has_more": offset + len(page) < total,
         },
     }
 
@@ -413,6 +458,7 @@ def register_queue(routes, server):
             raise web.HTTPBadRequest(text="days must be 3, 7, or 30")
 
         def load():
+            purge_enrich_results()
             sync_history_into_results(server.prompt_queue)
             return query_recent_results(days, limit, offset)
 
