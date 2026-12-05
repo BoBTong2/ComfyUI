@@ -38,11 +38,14 @@ def _graph_types(graph):
 def is_enrich_graph(graph):
     """Qwen enrich-only graphs output PreviewAny text — never a SaveImage edit result."""
     types = _graph_types(graph)
-    if "AILab_QwenVL_PromptEnhancer" not in types:
+    if not types.intersection({
+        "AILab_QwenVL_PromptEnhancer", "AILab_QwenVL", "AILab_QwenVL_Advanced",
+    }):
         return False
     return not types.intersection({
         "SaveImage", "SaveImageWebsocket", "Krea2EditModelPatch",
         "TextEncodeQwenImage21", "MiniMaxH3ImageConditioning", "PH3ImageConditioning",
+        "KreaSheetKSampler", "KSampler",
     })
 
 

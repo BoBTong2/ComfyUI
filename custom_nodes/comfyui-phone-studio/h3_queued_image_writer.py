@@ -12,13 +12,20 @@ from . import h3_image_prompt
 class H3QueuedImagePromptWriter:
     @classmethod
     def INPUT_TYPES(cls):
-        return {"required": {
-            "brief": ("STRING", {"multiline": True}),
-            "writing_style": (["faithful", "enriched"],),
-            "preset": (["none", "scene", "pov", "iphone_flash"],),
-            "sheet": ("BOOLEAN", {"default": True}),
-            "auto_vram": ("BOOLEAN", {"default": True}),
-        }}
+        return {
+            "required": {
+                "brief": ("STRING", {"multiline": True}),
+                "writing_style": (["faithful", "enriched"],),
+                "preset": (["none", "scene", "pov", "iphone_flash"],),
+                "sheet": ("BOOLEAN", {"default": True}),
+                "auto_vram": ("BOOLEAN", {"default": True}),
+            },
+            "optional": {
+                # When linked, phone studio still prefers client QwenVL vision writes;
+                # keep the socket so queued graphs can pass a real sheet tensor.
+                "sheet_image": ("IMAGE",),
+            },
+        }
 
     RETURN_TYPES = ("STRING",)
     RETURN_NAMES = ("작성한 프롬프트",)
@@ -29,9 +36,13 @@ class H3QueuedImagePromptWriter:
     def IS_CHANGED(cls, **kwargs):
         return float("nan")
 
-    def write(self, brief, writing_style, preset, sheet, auto_vram):
+    def write(self, brief, writing_style, preset, sheet, auto_vram, sheet_image=None):
         if not isinstance(brief, str) or not brief.strip():
             raise ValueError("장면 설명을 입력하세요.")
+        # Linked sheet_image marks identity mode; pixel vision for still writes is done
+        # client-side via QwenVL (Mac Gemma vision is off for phone image prompts).
+        if sheet_image is not None:
+            sheet = True
         context = get_executing_context()
         queued_prompt_id = getattr(context, "prompt_id", None) if context else None
         if auto_vram:

@@ -2245,7 +2245,9 @@ function graphFor(k,d){
         const note='\nReference photos are numbered 1–'+files.length+' in upload order (empty slots skipped). When the user says photo N, 사진 N, or N번, use that numbered reference.';
         for(const id of [34,35])n(id).value=(d['rule'+id]||n(id).value||'')+note;
       }
-      if(sheetIdentity)n(7).reference=['12',0];
+      // Gemma prewrite injects English text and skips in-graph QwenVL — keep sampler.reference
+      // so attached photos still reach generation (identity), not filename notes only.
+      if(g[7]?.class_type==='KreaSheetKSampler')n(7).reference=last;
     }else if(g[7]?.class_type==='KreaSheetKSampler'&&'reference' in n(7))delete n(7).reference;
     return g;
   }else if(k==='video'){
@@ -2400,13 +2402,20 @@ function attachQueuedImageWriter(graph,d){
   const briefId=String(Number(id)+1);
   const preset=normalizeImageWriterPreset(d);
   graph[briefId]={class_type:'PrimitiveStringMultiline',inputs:{value:guided},_meta:{title:'장면 설명'}};
-  graph[id]={class_type:'H3QueuedImagePromptWriter',inputs:{
+  const inputs={
     brief:[briefId,0],
     writing_style:d.writingStyle==='enriched'?'enriched':'faithful',
     preset,
     sheet:!!d.sheet,
     auto_vram:d.autoVram!=='off',
-  },_meta:{title:'Gemma4 · 예약 이미지 프롬프트'}};
+  };
+  if(d.sheet){
+    const sheetId=String(Number(id)+2);
+    graph[sheetId]={class_type:'LoadImage',inputs:{image:d.sheet},_meta:{title:'Writer · 캐릭터 시트'}};
+    inputs.sheet_image=[sheetId,0];
+    inputs.sheet=true;
+  }
+  graph[id]={class_type:'H3QueuedImagePromptWriter',inputs,_meta:{title:'Gemma4 · 예약 이미지 프롬프트'}};
   graph['5'].inputs.prompt=[id,0];
 }
 async function writerResult(session){
@@ -2426,7 +2435,43 @@ async function writerResult(session){
     await new Promise(resolve=>setTimeout(resolve,1800));
   }
 }
+function enrichVisionFiles(d,{owner='image',edit=false}={}){
+  if(edit||owner==='edit'){
+    const files=[];
+    if(d.image)files.push(d.image);
+    filledEditExtraRefs(d).forEach(ref=>files.push(ref.file));
+    return files;
+  }
+  if(owner==='image_h3'){
+    if(d.branch==='text')return [];
+    const files=[];
+    if(d.sheet)files.push(d.sheet);
+    filledH3ExtraRefs(d).forEach(ref=>files.push(ref.file));
+    return files;
+  }
+  if(owner==='image'||owner==='sheet')return filledKreaRefs(d,owner==='sheet'?REF_MAX.sheet:REF_MAX.image);
+  const files=[],max=refMaxFor('writer'),count=imageRefCount(d,max);
+  for(let i=1;i<=count;i++){const file=d[imageRefKey(i)];if(file)files.push(file)}
+  return files;
+}
+function attachEnrichVisionLoads(graph,files){
+  if(!files.length)return null;
+  let last=null;
+  files.forEach((file,i)=>{
+    const loadId=String(10+i);
+    graph[loadId]={class_type:'LoadImage',inputs:{image:file},_meta:{title:'영문화 참조 '+(i+1)}};
+    if(!last){last=[loadId,0];return}
+    const batchId=String(30+i);
+    graph[batchId]={class_type:'ImageBatch',inputs:{image1:last,image2:[loadId,0]},_meta:{title:'영문화 참조 묶음 '+(i+1)}};
+    last=[batchId,0];
+  });
+  return last;
+}
 async function writeGemmaImageFromWriter(d,{owner='writer',freeVram=true}={}){
+  // Mac Gemma vision is off for still-image phone writes — use QwenVL so sheet/refs are real pixels.
+  const visionOwner=owner==='edit'?'edit':owner;
+  if(enrichVisionFiles(d,{owner:visionOwner,edit:owner==='edit'}).length)
+    return await writeQwenImageInstruction(d,{owner:visionOwner,edit:owner==='edit'});
   const preset=normalizeImageWriterPreset(d);
   const textOnly=owner==='image_h3'&&d.branch==='text';
   const body={prompt:guidedWriterBrief(d,owner),writing_style:d.writingStyle==='enriched'?'enriched':'faithful',
@@ -2447,24 +2492,40 @@ function qwenWriterSystem(d,{edit=false}={}){
   const base=edit?editEnrichSystem(d):(d.writingStyle==='faithful'
     ?'You translate the user\'s scene description into one clear English image prompt. Preserve every meaningful detail. Do not invent new people, props, wardrobe, or lighting. Output only the English prompt.'
     :'You rewrite the user\'s scene description into one clear English image prompt. Translate Korean if needed. Preserve every concrete detail, then concretize only vague wording. Do not invent a new person or unrelated props. Output only the English prompt.');
-  return presetNote?base+'\n'+presetNote:base;
+  const vision=edit
+    ?'Attached images are the edit target (first) then optional references. Use visible identity, clothing, and layout from the pixels; do not invent a different person.'
+    :'Attached images are numbered references in order. Use visible identity, clothing, and setting from the pixels; do not invent a different person.';
+  return [base,presetNote,vision].filter(Boolean).join('\n');
 }
 async function writeQwenImageInstruction(d,{owner='image',edit=false}={}){
   const brief=guidedWriterBrief(d,owner);
   const model=editEnrichModel();
   const faithful=d.writingStyle==='faithful';
-  const styles=(await api('/object_info/AILab_QwenVL_PromptEnhancer')).AILab_QwenVL_PromptEnhancer.input.required.enhancement_style;
-  const styleChoices=Array.isArray(styles[0])?styles[0]:styles[1]?.options||[];
-  const enhancement_style=faithful
-    ?(styleChoices.includes('📝 Enhance')?'📝 Enhance':styleChoices[0])
-    :(styleChoices.includes('📝 Detailed Visual')?'📝 Detailed Visual':(styleChoices.includes('📝 Enhance')?'📝 Enhance':styleChoices[0]));
-  const graph={
-    '1':{class_type:'AILab_QwenVL_PromptEnhancer',inputs:{
-      model_name:model,quantization:'None (FP16)',attention_mode:'auto',use_torch_compile:false,device:'auto',
-      prompt_text:brief,enhancement_style,custom_system_prompt:qwenWriterSystem(d,{edit}),
-      max_tokens:edit?256:384,temperature:faithful?0.2:0.4,top_p:0.9,repetition_penalty:1.1,keep_model_loaded:false,seed:1}},
-    '2':{class_type:'PreviewAny',inputs:{source:['1',0]},_meta:{title:edit?'영문 편집 지시':'영문 이미지 프롬프트'}}
-  };
+  const vision=enrichVisionFiles(d,{owner,edit});
+  const system=qwenWriterSystem(d,{edit});
+  let graph;
+  if(vision.length){
+    graph={};
+    const image=attachEnrichVisionLoads(graph,vision);
+    graph['1']={class_type:'AILab_QwenVL',inputs:{
+      model_name:model,quantization:'None (FP16)',attention_mode:'auto',
+      preset_prompt:'🪄 Prompt Refine & Expand',custom_prompt:system+'\n\n'+brief,
+      max_tokens:edit?256:384,keep_model_loaded:false,seed:1,image},
+      _meta:{title:edit?'영문 편집 지시 · 비전':'영문 프롬프트 · 비전'}};
+  }else{
+    const styles=(await api('/object_info/AILab_QwenVL_PromptEnhancer')).AILab_QwenVL_PromptEnhancer.input.required.enhancement_style;
+    const styleChoices=Array.isArray(styles[0])?styles[0]:styles[1]?.options||[];
+    const enhancement_style=faithful
+      ?(styleChoices.includes('📝 Enhance')?'📝 Enhance':styleChoices[0])
+      :(styleChoices.includes('📝 Detailed Visual')?'📝 Detailed Visual':(styleChoices.includes('📝 Enhance')?'📝 Enhance':styleChoices[0]));
+    graph={
+      '1':{class_type:'AILab_QwenVL_PromptEnhancer',inputs:{
+        model_name:model,quantization:'None (FP16)',attention_mode:'auto',use_torch_compile:false,device:'auto',
+        prompt_text:brief,enhancement_style,custom_system_prompt:system,
+        max_tokens:edit?256:384,temperature:faithful?0.2:0.4,top_p:0.9,repetition_penalty:1.1,keep_model_loaded:false,seed:1}}
+    };
+  }
+  graph['2']={class_type:'PreviewAny',inputs:{source:['1',0]},_meta:{title:edit?'영문 편집 지시':'영문 이미지 프롬프트'}};
   const queued=await api('/prompt',{method:'POST',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(60000),
     body:JSON.stringify({prompt:graph,client_id:uuid(),
       extra_data:{phone_studio_brief:(brief).slice(0,100),phone_studio_helper:'enrich'},
@@ -3313,8 +3374,8 @@ function isEnrichRetryPayload(payload){
   if(!graph||typeof graph!=='object')return false;
   if(payload?.extra_data?.phone_studio_helper)return true;
   const types=new Set(Object.values(graph).map(n=>n?.class_type).filter(Boolean));
-  if(!types.has('AILab_QwenVL_PromptEnhancer'))return false;
-  for(const save of ['SaveImage','SaveImageWebsocket','Krea2EditModelPatch','TextEncodeQwenImage21','MiniMaxH3ImageConditioning','PH3ImageConditioning'])
+  if(!types.has('AILab_QwenVL_PromptEnhancer')&&!types.has('AILab_QwenVL')&&!types.has('AILab_QwenVL_Advanced'))return false;
+  for(const save of ['SaveImage','SaveImageWebsocket','Krea2EditModelPatch','TextEncodeQwenImage21','MiniMaxH3ImageConditioning','PH3ImageConditioning','KreaSheetKSampler','KSampler'])
     if(types.has(save))return false;
   return true;
 }
