@@ -504,6 +504,40 @@ function selectedSource(draft,name,previous){
   if(!value)return draft?.[previous];
   return selected?.value===value?selected:{value,label:value.split('/').pop()};
 }
+let continuationFrameSeq=0;
+async function refreshExtendStartFrame({force=false}={}){
+  const d=drafts.extend,video=d.video||'';
+  if(!video){
+    if(d.manual||d.manualFromVideo){
+      d.manual='';delete d.manualSelectedFile;delete d.manualFromVideo;save();
+      if(mode==='extend')refreshMedia('extend','manual');
+    }
+    return;
+  }
+  if(!force&&d.manual&&d.manualFromVideo===video)return;
+  const seq=++continuationFrameSeq;
+  try{
+    const frame=await post('/mobile/continuation-frame',{video});
+    if(seq!==continuationFrameSeq||drafts.extend.video!==video||!frame?.name)return;
+    drafts.extend.manual=frame.name;
+    drafts.extend.manualSelectedFile={
+      value:frame.name,
+      label:(drafts.extend.videoSelectedFile?.label||video.split('/').pop())+' · 마지막 프레임',
+    };
+    drafts.extend.manualFromVideo=video;
+    save();
+    if(mode==='extend'){
+      refreshMedia('extend','manual');
+      // restore=2 UI may have been hidden until sheet/video redraw finishes
+      if(String(drafts.extend.restore)==='2'||isAttachedSheet(drafts.extend.sheet)){
+        const tile=document.querySelector('.asset[data-input="manual"]');
+        if(!tile)draw();
+      }
+    }
+  }catch(err){
+    if(seq===continuationFrameSeq)message(err.message||'시작 프레임을 영상 끝에서 읽지 못했습니다.');
+  }
+}
 function selectMedia(owner,name,value,label){
   if(!value&&drafts[owner][name]){
     const previous=owner==='video'&&name==='image'?'lastFirstFrame':
@@ -517,11 +551,20 @@ function selectMedia(owner,name,value,label){
         drafts.extend[key]='';delete drafts.extend[key+'SelectedFile'];
       }
     }
+    // Stale start PNG from the previous source must not survive a video swap.
+    drafts.extend.manual='';delete drafts.extend.manualSelectedFile;delete drafts.extend.manualFromVideo;
   }
   drafts[owner][name]=value;drafts[owner][name+'SelectedFile']={value,label};save();
+  if(owner==='extend'&&name==='manual'&&value){
+    drafts.extend.manualFromVideo=drafts.extend.video||'';
+    save();
+  }
   // Sheet attach/clear toggles generation controls — full redraw, not just the media tile.
   if(owner==='extend'&&['sheet','sheetB','video'].includes(name))
-    queueMicrotask(()=>{if(mode===owner)draw()});
+    queueMicrotask(()=>{
+      if(mode===owner)draw();
+      if(name==='video'&&value)refreshExtendStartFrame({force:true});
+    });
   else if(owner==='video'&&name==='sheet'&&drafts.video.useSheet)
     queueMicrotask(()=>{if(mode===owner)draw()});
 }
@@ -1805,7 +1848,17 @@ function draw(){
       }
     }
   }
-  if(k==='extend'){media(p,'video','이어갈 원본 영상','video');continuationReferences(p,d);if(d.restore==='2')media(p,'manual','첫 프레임 PNG','image')}
+  if(k==='extend'){
+    media(p,'video','이어갈 원본 영상','video');
+    continuationReferences(p,d);
+    // Attached sheet forces restore=2 (PNG start). Auto-fill from the source video's last frame.
+    const showStart=String(d.restore)==='2'||isAttachedSheet(d.sheet);
+    if(showStart){
+      p.append(el('p','시작 프레임은 원본 영상의 마지막 장에서 자동으로 뽑습니다. 따로 올릴 필요는 없고, 바꿀 때만 아래에서 고르세요.','hint'));
+      media(p,'manual','시작 프레임 (영상 끝 · 자동)','image');
+      if(d.video&&(!d.manual||d.manualFromVideo!==d.video))queueMicrotask(()=>refreshExtendStartFrame({force:!d.manual||d.manualFromVideo!==d.video}));
+    }
+  }
   if(k==='tools'){
     applyToolsChrome();
     toolsToolToggle(p);
@@ -2558,11 +2611,12 @@ async function runStudioQueuedJob(item){
       d.restore='2';
       setDraft('restore','2','extend');
     }
-    if(k==='extend'&&String(d.restore)==='2'&&!d.manual&&d.video){
-      setPrepStatus(job,'prompt','이어가기 첫 프레임 PNG를 준비하는 중…');
+    if(k==='extend'&&String(d.restore)==='2'&&d.video&&(!d.manual||d.manualFromVideo!==d.video)){
+      setPrepStatus(job,'prompt','이어가기 시작 프레임(영상 끝)을 준비하는 중…');
       const frame=await post('/mobile/continuation-frame',{video:d.video});
-      if(!frame?.name)throw Error('이어갈 영상의 첫 프레임 PNG를 만들지 못했습니다.');
-      d.manual=frame.name;setDraft('manual',frame.name,'extend');
+      if(!frame?.name)throw Error('이어갈 영상의 시작 프레임 PNG를 만들지 못했습니다.');
+      d.manual=frame.name;d.manualFromVideo=d.video;
+      setDraft('manual',frame.name,'extend');setDraft('manualFromVideo',d.video,'extend');
     }
     setPrepStatus(job,'prompt','생성 대기열에 넣는 중…');
     if(k==='image'||k==='image_h3'||k==='video'||k==='extend')await ensureLoraChoices();
