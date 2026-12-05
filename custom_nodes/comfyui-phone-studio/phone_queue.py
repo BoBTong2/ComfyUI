@@ -29,6 +29,14 @@ def _sheet_qwen(graph):
     return False
 
 
+def is_helper_item(item):
+    """Qwen/Gemma enrich prompts are internal prep — not user-visible studio jobs."""
+    extra = item[3] if isinstance(item, (list, tuple)) and len(item) > 3 else {}
+    if not isinstance(extra, dict):
+        return False
+    return bool(extra.get("phone_studio_helper"))
+
+
 def describe(item):
     _, job_id, graph, extra, outputs = item[:5]
     types = {node.get("class_type") for node in graph.values()}
@@ -216,6 +224,8 @@ def upsert_result(row):
 def save_failure(item, messages):
     if any(event == "execution_interrupted" for event, _ in messages):
         return
+    if is_helper_item(item):
+        return
     error = next((data for event, data in reversed(messages) if event == "execution_error"), {})
     job = describe(item)
     node = str(error.get("node_type") or "")
@@ -244,6 +254,8 @@ def save_failure(item, messages):
 
 def save_completed_result(item, history_result, status):
     if status is None or getattr(status, "status_str", None) != "success" or not item:
+        return
+    if is_helper_item(item):
         return
     prompt_id = item[1]
     history_item = {
@@ -411,6 +423,8 @@ def register_queue(routes, server):
     async def snapshot(request):
         running, pending = server.prompt_queue.get_current_queue_volatile()
         registry = get_progress_state()
+        running = [item for item in running if not is_helper_item(item)]
+        pending = [item for item in pending if not is_helper_item(item)]
         return web.json_response({
             "running": [dict(describe(item), stages=stages(item[1], registry)) for item in running],
             "pending": [describe(item) for item in sorted(pending, key=lambda row: (row[0], row[1]))]

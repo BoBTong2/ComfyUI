@@ -697,16 +697,27 @@ function setPrepStatus(job,prep,text){
   save();renderQueue();refreshActiveJobProgress();
   if(mode===jobNoticeMode(job))$('#result')&&showResult();
 }
+function cancelHelperPrompt(item){
+  const helper=item?.helperPromptId;
+  if(!helper)return;
+  void post('/mobile/queue/cancel',{id:helper}).catch(()=>{});
+  void post('/api/jobs/'+encodeURIComponent(helper)+'/cancel',{}).catch(()=>{});
+}
 function cancelPrepJob(id){
   const idx=prepQueue.findIndex(item=>item.id===id);
   if(idx>=0){
     const [item]=prepQueue.splice(idx,1);
+    cancelHelperPrompt(item);
     const own=jobs.find(j=>j.id===item.id);
     if(own){own.status='취소됨';own.prep=null;own.error='대기 중 준비를 취소했습니다.';save()}
     renderQueue();if(mode===jobNoticeMode(item))showResult();
     return true;
   }
-  if(prepActive?.id===id){prepActive.cancel=true;return true}
+  if(prepActive?.id===id){
+    prepActive.cancel=true;
+    cancelHelperPrompt(prepActive);
+    return true;
+  }
   return false;
 }
 async function waitComfyQueueIdle({label='작업',timeoutMs=1800000}={}){
@@ -2443,8 +2454,12 @@ async function writeQwenImageInstruction(d,{owner='image',edit=false}={}){
     '2':{class_type:'PreviewAny',inputs:{source:['1',0]},_meta:{title:edit?'영문 편집 지시':'영문 이미지 프롬프트'}}
   };
   const queued=await api('/prompt',{method:'POST',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(60000),
-    body:JSON.stringify({prompt:graph,client_id:uuid(),extra_data:{phone_studio_brief:(brief).slice(0,100)},partial_execution_targets:['2']})});
-  return await awaitJobNodeText(queued.prompt_id,['2','1']);
+    body:JSON.stringify({prompt:graph,client_id:uuid(),
+      extra_data:{phone_studio_brief:(brief).slice(0,100),phone_studio_helper:'enrich'},
+      partial_execution_targets:['2']})});
+  if(prepActive)prepActive.helperPromptId=queued.prompt_id;
+  try{return await awaitJobNodeText(queued.prompt_id,['2','1'])}
+  finally{if(prepActive?.helperPromptId===queued.prompt_id)delete prepActive.helperPromptId}
 }
 function injectPrewrittenImagePrompt(graph,d,english){
   const id='80';
@@ -2505,6 +2520,7 @@ function editEnrichSystem(d){
 async function awaitJobNodeText(promptId,nodeIds,timeoutMs=240000){
   const started=Date.now();
   while(Date.now()-started<timeoutMs){
+    if(prepActive?.cancel)throw Object.assign(Error('준비를 취소했습니다.'),{cancelled:true});
     await new Promise(resolve=>setTimeout(resolve,700));
     let response;
     try{response=await fetch('/api/jobs/'+encodeURIComponent(promptId),{cache:'no-store',signal:AbortSignal.timeout(12000)})}
@@ -2689,9 +2705,15 @@ async function pumpPrepQueue(){
   }finally{prepPumping=false;renderQueue()}
 }
 function enqueueStudioJob(k,d,preview=false,{noticeMode}={}){
+  const notice=noticeMode||k;
+  // Double-tap / dual tracking: one open prep for the same mode (preview is separate).
+  const same=item=>!!item&&(!!item.preview===!!preview)&&item.k===k&&(item.noticeMode||item.k)===notice;
+  if(prepQueue.some(same)||same(prepActive)){
+    message('같은 작업이 이미 준비·실행 중입니다. 작업 현황에서 하나만 확인하세요.');
+    return null;
+  }
   const id='prep-'+uuid();
   const brief=d.prompt||(k==='image'&&(d.fixedConditions||d.image))||(k==='image_h3'&&d.sheet)||(k==='tools'&&(d.video||d.sheet))||'';
-  const notice=noticeMode||k;
   const title=(notice==='sheet'||(k==='sheet'))?'캐릭터 시트 생성':studioJobTitle(k,d);
   const job={id,k,preview,when:Date.now(),status:'처리 중',prep:'queued',title,
     brief:String(brief||'').trim().slice(0,100),noticeMode:notice};
