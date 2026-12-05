@@ -16,6 +16,7 @@ from .phone_projects import register as register_projects
 from .krea_detail import register_detail
 from .h3_image_prompt import register as register_h3_image_prompt
 from .h3_queued_image_writer import H3QueuedImagePromptWriter
+from .erase_person import PhoneStudioErasePerson
 from .prompt_reuse import CACHE_NODE, PromptReuse, attach_cache
 
 ROOT = Path(__file__).parent
@@ -23,9 +24,11 @@ ROUTES = PromptServer.instance.routes
 NODE_CLASS_MAPPINGS = {
     CACHE_NODE: PromptReuse,
     "H3QueuedImagePromptWriter": H3QueuedImagePromptWriter,
+    "PhoneStudioErasePerson": PhoneStudioErasePerson,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     "H3QueuedImagePromptWriter": "Gemma4 · 예약 이미지 프롬프트",
+    "PhoneStudioErasePerson": "Phone Studio · 인물 제거",
 }
 CONFIG_KEYS = {"image", "image_h3", "video", "extend", "edit", "edit_qwen", "edit_h3", "face_fix"}
 PromptServer.instance.add_on_prompt_handler(attach_cache)

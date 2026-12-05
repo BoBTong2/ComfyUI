@@ -457,7 +457,7 @@ function defaults(k){
     if(eng==='qwen'&&eg){
       const sampler=eg[6].inputs;
       return {engine:'qwen',prompt:eg[5].inputs.prompt||'',image:'',person:'',refCount:'1',
-        writerBackend:'qwen',writingStyle:'enriched',imagePreset:'none',
+        writerBackend:'qwen',writingStyle:'enriched',imagePreset:'none',useVaeRef:true,
         resolution:Number(eg[5].inputs.resolution||0),
         seed:sampler.seed,seedPolicy:'random',steps:8,cfg:1,sampler:'euler',scheduler:'simple',denoise:1,
         unet:eg[1].inputs.unet_name,weightDtype:eg[1].inputs.weight_dtype||'default',
@@ -1619,9 +1619,14 @@ function editControls(p,d){
   editExtraRefControls(p,d);
   if(editEngine()==='qwen'){
     editPromptField(p,d);
-    p.append(el('p','Qwen 2.1 Image Edit · 원본을 image_1로 넣고 추가 참조는 image_2…. 기본 8스텝 · CFG 1 · resolution 0(원본 크기).','hint'));
+    p.append(el('p','Qwen 2.1 Image Edit · 원본을 image_1로 넣고 추가 참조는 image_2…. 기본 8스텝 · CFG 1 · resolution 0(원본 크기). 인물 제거·배경만 남기기는 VAE 참조를 끄고 지시를 구체화합니다.','hint'));
     const sample=pair(p);num(sample,'steps','스텝',1,40,1);num(sample,'cfg','CFG',0,8,.1);
     const a=adv(p);
+    const label=el('label',undefined,'writer-option'),check=el('input');
+    check.type='checkbox';check.name='useVaeRef';check.checked=d.useVaeRef!==false;
+    label.append(check,el('span','VAE 참조 고정 · 정체성 강화'));a.append(label);
+    check.onchange=()=>setDraft('useVaeRef',check.checked);
+    p.append(el('p','인물 지우기·배경만 남기기면 이 옵션을 끄세요(자동으로도 끕니다).','hint'));
     num(a,'resolution','참조 해상도 · 0=원본',0,2048,32);
     select(a,'sampler','샘플러',['euler','euler_ancestral','dpmpp_2m']);
     select(a,'scheduler','스케줄러',['simple','normal','sgm_uniform','karras']);
@@ -1630,7 +1635,7 @@ function editControls(p,d){
   }
   if(editEngine()==='h3'){
     editPromptField(p,d);
-    p.append(el('p','MiniMax H3 Image Edit · 짧은 지시는 자동으로 Edit <Picture 1> 형식으로 붙습니다. 추가 참조는 <Picture 2>…. 기본 6스텝 · CFG 1 · 원본 크기.','hint'));
+    p.append(el('p','MiniMax H3 Image Edit · 짧은 지시는 자동으로 Edit <Picture 1> 형식으로 붙습니다. 추가 참조는 <Picture 2>…. 기본 6스텝 · CFG 1 · 원본 크기. 인물 제거는 VAE 참조를 끕니다.','hint'));
     const sample=pair(p);num(sample,'steps','스텝',1,40,1);num(sample,'cfg','CFG',0,8,.1);
     const a=adv(p);
     const label=el('label',undefined,'writer-option'),check=el('input');
@@ -2112,13 +2117,31 @@ function graphFor(k,d){
     const eng=editEngine();
     const source=configs[editConfigKey()]||configs.edit;
     const eg=JSON.parse(JSON.stringify(source.graph)), en=i=>eg[i].inputs;
+    // Person erase: rembg mask + OpenCV fill — diffusion VAE-lock cannot clear people.
+    // Person erase: rembg + generative empty fill (VAE-lock edit cannot clear people).
+    if((eng==='qwen'||eng==='h3')&&(d.useVaeRef===false)&&(isEditEraseIntent(d.prompt)||isEditEraseIntent(d.english))){
+      const saveId=EDIT_ENGINES[eng].save;
+      const prefix=(source.graph?.[saveId]?.inputs?.filename_prefix)||(eng==='h3'?'FrameStudio/EditH3':'FrameStudio/EditQwen');
+      const erase={
+        '4':{class_type:'LoadImage',inputs:{image:need(d.image,'편집할 이미지')},_meta:{title:'편집할 이미지'}},
+        '50':{class_type:'PhoneStudioErasePerson',inputs:{image:['4',0],grow:24,blur:21},_meta:{title:'인물 제거 · 배경 채우기'}},
+        [saveId]:{class_type:'SaveImage',inputs:{filename_prefix:prefix,images:['50',0]},_meta:{title:'저장'}},
+      };
+      if(d.eraseFill){
+        erase['51']={class_type:'LoadImage',inputs:{image:d.eraseFill},_meta:{title:'빈 배경 채우기'}};
+        erase['50'].inputs.fill_image=['51',0];
+      }
+      return erase;
+    }
     if(eng==='qwen'){
       Object.assign(en(1),{unet_name:d.unet,weight_dtype:d.weightDtype||'default'});
       en(2).clip_name=d.clipName;en(3).vae_name=d.vaeName;
       en(4).image=need(d.image,'편집할 이미지');
       Object.assign(en(5),{prompt:need((d.prompt||'').trim(),'편집 지시'),negative_prompt:'',resolution:Number(d.resolution||0)});
       for(const key of Object.keys(en(5)))if(key.startsWith('images.'))delete en(5)[key];
-      en(5)['images.image_1']=['4',0];en(5).vae=['3',0];
+      en(5)['images.image_1']=['4',0];
+      // VAE ref latents lock source pixels — disable for erase/background-only edits.
+      if(d.useVaeRef===false)delete en(5).vae;else en(5).vae=['3',0];
       filledEditExtraRefs(d).forEach((ref,idx)=>{
         const n=idx+2,loadId=String(100+n);
         eg[loadId]={class_type:'LoadImage',inputs:{image:ref.file},_meta:{title:'참조 image_'+n}};
@@ -2131,7 +2154,9 @@ function graphFor(k,d){
       Object.assign(en(1),{unet_name:d.unet,weight_dtype:d.weightDtype||'default'});
       en(2).clip_name=d.clipName;en(2).device='cpu';en(3).vae_name=d.vaeName;
       en(4).image=need(d.image,'편집할 이미지');
-      Object.assign(en(5),{prompt:need((d.prompt||'').trim(),'편집 지시'),width:0,height:0});
+      let h3EditPrompt=need((d.prompt||'').trim(),'편집 지시');
+      if(!/^edit\s*<picture\s*1\s*>/i.test(h3EditPrompt))h3EditPrompt='Edit <Picture 1>: '+h3EditPrompt;
+      Object.assign(en(5),{prompt:h3EditPrompt,width:0,height:0});
       for(const key of Object.keys(en(5)))if(key.startsWith('images.'))delete en(5)[key];
       en(5)['images.image_1']=['4',0];
       if(d.useVaeRef===false)delete en(5).vae;else en(5).vae=['3',0];
@@ -2580,6 +2605,37 @@ async function writePrompt(d,{aspectRatio,durationSeconds,imageFile,brief}={}){
 }
 const EDIT_ENRICH_SYSTEM_FAITHFUL='You translate the user\'s image-edit instruction into clear English. Preserve every meaningful word and detail: colors, clothing, materials, counts, left/right, body ownership, contact, quoted text, and negations. Do not add new details, props, lighting, or style. Do not invent a new person or scene. Keep the instruction concise. Output only the English edit instruction with no quotes, labels, or commentary.';
 const EDIT_ENRICH_SYSTEM_ENRICHED='You rewrite the user\'s image-edit instruction into one clear English edit prompt. Translate Korean or any other language into English. Preserve every concrete detail: colors, clothing, materials, counts, left/right, body ownership, contact, quoted text, and negations. Concretize only vague how/where wording; do not invent a new person, scene, or unrelated props. Output only the English edit instruction with no quotes, labels, or commentary.';
+const EDIT_ERASE_ENGLISH_QWEN='Completely remove every person from image_1. Inpaint and fill that area with a natural continuation of the surrounding subway/room background only. The final photo must show empty background with no people, no body parts, and no silhouette.';
+const EDIT_ERASE_ENGLISH_H3='completely remove every person from the photo. Fill the removed area with plausible continuation of the background only. No people, no body parts, no silhouette.';
+const EDIT_ERASE_ENGLISH_KREA='Completely remove every person from the photo and fill with background only. No people remain.';
+function isEditEraseIntent(text){
+  const raw=String(text||'');
+  if(!raw.trim())return false;
+  if(/(인물|사람).{0,8}(지워|제거|없애|삭제)/.test(raw))return true;
+  if(/(배경\s*만|사람\s*없이|인물\s*없이)/.test(raw))return true;
+  const t=raw.toLowerCase();
+  if(/(remove|erase|delete|wipe)\s+(the\s+)?(person|people|figure|subject|woman|man|girl|boy)/.test(t))return true;
+  if(/(no people|empty background|background only|without (the )?person)/.test(t))return true;
+  return false;
+}
+function editEraseEnglish(eng){
+  if(eng==='h3')return EDIT_ERASE_ENGLISH_H3;
+  if(eng==='krea2')return EDIT_ERASE_ENGLISH_KREA;
+  return EDIT_ERASE_ENGLISH_QWEN;
+}
+function applyEditErasePolicy(d){
+  const eng=d.editEngine||editEngine();
+  const hit=isEditEraseIntent(d.prompt)||isEditEraseIntent(d.english);
+  if(!hit)return false;
+  d.useVaeRef=false;
+  d.english=editEraseEnglish(eng);
+  if(Number(d.steps||0)<12)d.steps=12;
+  if(eng==='krea2'){
+    d.task='general';
+    if(d.recipe!=='raw'){d.recipe='raw';d.steps=Math.max(Number(d.steps)||20,20);d.cfg=Math.max(Number(d.cfg)||3,3)}
+  }
+  return true;
+}
 function editEnrichModel(){
   return configs.image?.graph?.[10]?.inputs?.model_name
     ||configs.edit?.graph?.[10]?.inputs?.model_name
@@ -2588,7 +2644,10 @@ function editEnrichModel(){
 function editEnrichSystem(d){
   const base=d?.writingStyle==='faithful'?EDIT_ENRICH_SYSTEM_FAITHFUL:EDIT_ENRICH_SYSTEM_ENRICHED;
   const presetNote=IMAGE_WRITER_PRESET_NOTES[normalizeImageWriterPreset(d)]||'';
-  return presetNote?base+'\n'+presetNote:base;
+  const erase=isEditEraseIntent(d?.prompt)
+    ?'If the user asks to remove people / keep background only: write a strong English erase+inpaint instruction that fills the person\'s area with background. Do not preserve facial identity. Do not keep the person.'
+    :'';
+  return [base,presetNote,erase].filter(Boolean).join('\n');
 }
 async function awaitJobNodeText(promptId,nodeIds,timeoutMs=240000){
   const started=Date.now();
@@ -2614,6 +2673,73 @@ async function awaitJobNodeText(promptId,nodeIds,timeoutMs=240000){
     }
   }
   throw Error('영문 정리가 시간 초과됐습니다.');
+}
+async function awaitJobImages(promptId,nodeIds,timeoutMs=900000){
+  const started=Date.now();
+  while(Date.now()-started<timeoutMs){
+    if(prepActive?.cancel)throw Object.assign(Error('준비를 취소했습니다.'),{cancelled:true});
+    await new Promise(resolve=>setTimeout(resolve,900));
+    let response;
+    try{response=await fetch('/api/jobs/'+encodeURIComponent(promptId),{cache:'no-store',signal:AbortSignal.timeout(12000)})}
+    catch{continue}
+    if(response.status===404||!response.ok)continue;
+    const job=await response.json();
+    if(job.status==='pending'||job.status==='in_progress')continue;
+    if(job.status==='failed')throw Error(job.execution_error?.exception_message||'빈 배경 생성에 실패했습니다.');
+    if(job.status==='cancelled')throw Error('빈 배경 생성이 취소됐습니다.');
+    if(job.status==='completed'){
+      for(const id of nodeIds){
+        const imgs=job.outputs?.[id]?.images;
+        if(Array.isArray(imgs)&&imgs[0]?.filename)return imgs;
+      }
+      throw Error('빈 배경 이미지를 읽지 못했습니다.');
+    }
+  }
+  throw Error('빈 배경 생성이 시간 초과됐습니다.');
+}
+async function uploadBlobAsInput(blob,filename){
+  const form=new FormData();
+  form.append('image',blob,filename);
+  form.append('overwrite','true');
+  const data=await api('/upload/image',{method:'POST',body:form});
+  if(!data?.name)throw Error('빈 배경을 입력 폴더에 올리지 못했습니다.');
+  return data.name;
+}
+async function generateEraseFillBackground(d){
+  if(!configs.image_h3)configs.image_h3=await api('/mobile/config/image_h3');
+  const sourceName=need(d.image,'편집할 이미지');
+  const size=await measureImageSize(sourceName);
+  const w=Math.max(64,Math.round(size.width/32)*32);
+  const h=Math.max(64,Math.round(size.height/32)*32);
+  const g=JSON.parse(JSON.stringify(configs.image_h3.graph));
+  const n=i=>g[i].inputs;
+  const prompt='Empty public transit interior matching a subway car photo: vacant metallic silver bench seat, stainless steel vertical handrail, off-white wall panels, yellow and black hazard stripes, dark gray floor, bright even lighting, no people, no passengers, no body parts, photorealistic empty background only';
+  Object.assign(n(5),{prompt,width:w,height:h});
+  for(const key of Object.keys(n(5)))if(key.startsWith('images.'))delete n(5)[key];
+  delete n(5).vae;delete g['4'];
+  Object.assign(n(7),{
+    seed:crypto.getRandomValues(new Uint32Array(1))[0],
+    steps:Math.max(8,Number(n(7).steps)||12),
+    cfg:Number(n(7).cfg)||1,
+    sampler_name:n(7).sampler_name||'euler',
+    scheduler:n(7).scheduler||'simple',
+    denoise:1,
+  });
+  if(g['9']?.inputs)g['9'].inputs.filename_prefix='FrameStudio/EraseFill';
+  applyProjectOutputPrefix(g);
+  const queued=await api('/prompt',{method:'POST',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(60000),
+    body:JSON.stringify({prompt:g,client_id:uuid(),partial_execution_targets:['9'],extra_data:{phone_studio_brief:'erase-fill'}})});
+  if(!queued?.prompt_id)throw Error('빈 배경 생성을 대기열에 넣지 못했습니다.');
+  if(prepActive)prepActive.helperPromptId=queued.prompt_id;
+  try{
+    const imgs=await awaitJobImages(queued.prompt_id,['9']);
+    const im=imgs[0];
+    const url='/view?'+new URLSearchParams({filename:im.filename,subfolder:im.subfolder||'',type:im.type||'output'});
+    const blob=await (await fetch(url,{cache:'no-store'})).blob();
+    return await uploadBlobAsInput(blob,'erase_fill_'+Date.now()+'.png');
+  }finally{
+    if(prepActive?.helperPromptId===queued.prompt_id)delete prepActive.helperPromptId;
+  }
 }
 async function enrichEditInstruction(d){
   if(normalizeWriterBackend(d)==='gemma4')return await writeGemmaImageFromWriter(d,{owner:'edit',freeVram:false});
@@ -2700,16 +2826,37 @@ async function runStudioQueuedJob(item){
           d.canvasRatio=closestEditRatio(size.width,size.height,editRatios);
         }else d.canvasRatio=migrateEditRatio(d.canvasRatio,editRatios);
       }
-      setPrepStatus(job,'writer',normalizeWriterBackend(d)==='gemma4'
-        ?'Gemma4로 편집 지시를 영문화하는 중…'
-        :(d.writingStyle==='faithful'?'편집 지시를 담백히 영문으로 옮기는 중…':'편집 지시를 영문으로 구체화하는 중…'));
-      const english=await enrichEditInstruction(d);
-      d.english=english;
-      if(preview){
-        setDraft('english',english,'edit');
-        if(job){job.status='완료';job.prep=null;job.english=english;job.preview=true;save()}
-        if(mode===k){message('영문 지시를 정리했습니다.');showResult()}
-        return;
+      if(isEditEraseIntent(d.prompt)){
+        applyEditErasePolicy(d);
+        setDraft('useVaeRef',false,'edit');
+        setDraft('english',d.english,'edit');
+        if(preview){
+          if(job){job.status='완료';job.prep=null;job.english=d.english;job.preview=true;save()}
+          if(mode===k){message('인물 제거 모드 · 배경만 남기기로 정리했습니다.');showResult()}
+          return;
+        }
+        const engErase=d.editEngine||editEngine();
+        if(engErase==='qwen'||engErase==='h3'){
+          setPrepStatus(job,'prompt','빈 배경을 만든 뒤 인물을 지웁니다…');
+          d.eraseFill=await generateEraseFillBackground(d);
+        }
+      }else{
+        setPrepStatus(job,'writer',normalizeWriterBackend(d)==='gemma4'
+          ?'Gemma4로 편집 지시를 영문화하는 중…'
+          :(d.writingStyle==='faithful'?'편집 지시를 담백히 영문으로 옮기는 중…':'편집 지시를 영문으로 구체화하는 중…'));
+        const english=await enrichEditInstruction(d);
+        d.english=english;
+        if(applyEditErasePolicy(d)){
+          setDraft('useVaeRef',false,'edit');
+          setDraft('english',d.english,'edit');
+          if(Number(d.steps)>=12)setDraft('steps',d.steps,'edit');
+        }
+        if(preview){
+          setDraft('english',d.english,'edit');
+          if(job){job.status='완료';job.prep=null;job.english=d.english;job.preview=true;save()}
+          if(mode===k){message('영문 지시를 정리했습니다.');showResult()}
+          return;
+        }
       }
     }
     if(item.cancel)throw Object.assign(Error('준비를 취소했습니다.'),{cancelled:true});

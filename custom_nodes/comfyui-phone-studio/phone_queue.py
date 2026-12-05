@@ -69,6 +69,8 @@ def describe(item):
         title = "H3 영상 이어가기"
     elif "H3DirectPOVConditioning" in types:
         title = "H3 영상 생성"
+    elif "PhoneStudioErasePerson" in types:
+        title = "인물 제거 · 배경만"
     elif "Krea2EditModelPatch" in types:
         title = "Krea 2 이미지 편집"
     elif "TextEncodeQwenImage21" in types:
