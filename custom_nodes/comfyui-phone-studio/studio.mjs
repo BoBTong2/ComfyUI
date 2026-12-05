@@ -2706,21 +2706,23 @@ async function uploadBlobAsInput(blob,filename){
   return data.name;
 }
 async function generateEraseFillBackground(d){
-  if(!configs.image_h3)configs.image_h3=await api('/mobile/config/image_h3');
+  // Same camera as the attachment: H3 edit with Picture 1, no VAE pixel lock.
+  // Result is mask-composited later — never replaces the whole frame.
+  if(!configs.edit_h3)configs.edit_h3=await api('/mobile/config/edit_h3');
   const sourceName=need(d.image,'편집할 이미지');
-  const size=await measureImageSize(sourceName);
-  const w=Math.max(64,Math.round(size.width/32)*32);
-  const h=Math.max(64,Math.round(size.height/32)*32);
-  const g=JSON.parse(JSON.stringify(configs.image_h3.graph));
+  const g=JSON.parse(JSON.stringify(configs.edit_h3.graph));
   const n=i=>g[i].inputs;
-  const prompt='Empty public transit interior matching a subway car photo: vacant metallic silver bench seat, stainless steel vertical handrail, off-white wall panels, yellow and black hazard stripes, dark gray floor, bright even lighting, no people, no passengers, no body parts, photorealistic empty background only';
-  Object.assign(n(5),{prompt,width:w,height:h});
+  const prompt='Edit <Picture 1>: keep the exact same camera angle, framing, poles, yellow-black hazard stripes, window, floor and metallic bench layout. Completely remove every person and body part. Fill only with empty seat and background continuation. No people.';
+  n(2).device='cpu';
+  n(4).image=sourceName;
+  Object.assign(n(5),{prompt,width:0,height:0});
   for(const key of Object.keys(n(5)))if(key.startsWith('images.'))delete n(5)[key];
-  delete n(5).vae;delete g['4'];
+  n(5)['images.image_1']=['4',0];
+  delete n(5).vae;
   Object.assign(n(7),{
     seed:crypto.getRandomValues(new Uint32Array(1))[0],
-    steps:Math.max(8,Number(n(7).steps)||12),
-    cfg:Number(n(7).cfg)||1,
+    steps:Math.max(12,Number(n(7).steps)||12),
+    cfg:Math.max(1,Number(n(7).cfg)||1),
     sampler_name:n(7).sampler_name||'euler',
     scheduler:n(7).scheduler||'simple',
     denoise:1,
@@ -2728,8 +2730,8 @@ async function generateEraseFillBackground(d){
   if(g['9']?.inputs)g['9'].inputs.filename_prefix='FrameStudio/EraseFill';
   applyProjectOutputPrefix(g);
   const queued=await api('/prompt',{method:'POST',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(60000),
-    body:JSON.stringify({prompt:g,client_id:uuid(),partial_execution_targets:['9'],extra_data:{phone_studio_brief:'erase-fill'}})});
-  if(!queued?.prompt_id)throw Error('빈 배경 생성을 대기열에 넣지 못했습니다.');
+    body:JSON.stringify({prompt:g,client_id:uuid(),partial_execution_targets:['9'],extra_data:{phone_studio_brief:'erase-fill-same-frame'}})});
+  if(!queued?.prompt_id)throw Error('같은 구도 배경 채우기를 대기열에 넣지 못했습니다.');
   if(prepActive)prepActive.helperPromptId=queued.prompt_id;
   try{
     const imgs=await awaitJobImages(queued.prompt_id,['9']);
@@ -2836,9 +2838,14 @@ async function runStudioQueuedJob(item){
           return;
         }
         const engErase=d.editEngine||editEngine();
-        if(engErase==='qwen'||engErase==='h3'){
-          setPrepStatus(job,'prompt','빈 배경을 만든 뒤 인물을 지웁니다…');
+        if(engErase==='h3'){
+          // Same-camera H3 fill, then mask-composite (never swaps the whole frame).
+          setPrepStatus(job,'prompt','같은 구도로 인물만 지우는 중…');
           d.eraseFill=await generateEraseFillBackground(d);
+        }else if(engErase==='qwen'){
+          // Qwen erase uses local LaMa same-frame fill inside PhoneStudioErasePerson.
+          setPrepStatus(job,'prompt','같은 구도로 인물만 지우는 중…');
+          delete d.eraseFill;
         }
       }else{
         setPrepStatus(job,'writer',normalizeWriterBackend(d)==='gemma4'

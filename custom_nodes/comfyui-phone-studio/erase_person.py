@@ -1,8 +1,12 @@
-"""Remove people from a still. Prefer generative fill; fall back to multi-scale inpaint."""
+"""Remove people while keeping the original framing. Prefer LaMa; optional fill only inside the mask."""
+from pathlib import Path
+
 import cv2
 import numpy as np
 import torch
 from rembg import new_session, remove
+
+from folder_paths import models_dir
 
 
 def _as_rgb_uint8(frame):
@@ -32,6 +36,43 @@ def _person_mask(rgb, session, grow, blur):
     return person
 
 
+def _pad_to_mod(x, mod=8):
+    if x.ndim == 2:
+        h, w = x.shape
+        nh = (h + mod - 1) // mod * mod
+        nw = (w + mod - 1) // mod * mod
+        out = np.zeros((nh, nw), dtype=x.dtype)
+        out[:h, :w] = x
+        return out
+    h, w, c = x.shape
+    nh = (h + mod - 1) // mod * mod
+    nw = (w + mod - 1) // mod * mod
+    out = np.zeros((nh, nw, c), dtype=x.dtype)
+    out[:h, :w] = x
+    return out
+
+
+def _lama_inpaint(rgb, person):
+    """Same-frame generative fill via local big-lama.pt; unmasked pixels stay from rgb."""
+    model_path = Path(models_dir) / "lama" / "big-lama.pt"
+    if not model_path.is_file():
+        return None
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    model = PhoneStudioErasePerson._lama_model(device, model_path)
+    h0, w0 = rgb.shape[:2]
+    img = _pad_to_mod(rgb)
+    msk = _pad_to_mod(person)
+    img_n = np.transpose(img.astype(np.float32) / 255.0, (2, 0, 1))
+    msk_n = (msk.astype(np.float32) / 255.0)[None, ...]
+    msk_n = (msk_n > 0).astype(np.float32)
+    image_t = torch.from_numpy(img_n)[None].to(device)
+    mask_t = torch.from_numpy(msk_n)[None].to(device)
+    out = model(image_t, mask_t)
+    out = out[0].permute(1, 2, 0).detach().cpu().numpy()
+    out = (out[:h0, :w0] * 255).clip(0, 255).astype(np.uint8)
+    return _lock_unmasked(rgb, out, person)
+
+
 def _multiscale_inpaint(rgb, person):
     h, w = person.shape
     if int(person.max()) == 0:
@@ -43,41 +84,37 @@ def _multiscale_inpaint(rgb, person):
     _, msmall = cv2.threshold(msmall, 127, 255, cv2.THRESH_BINARY)
     filled_s = cv2.inpaint(cv2.cvtColor(small, cv2.COLOR_RGB2BGR), msmall, 7, cv2.INPAINT_NS)
     filled = cv2.resize(cv2.cvtColor(filled_s, cv2.COLOR_BGR2RGB), (w, h), interpolation=cv2.INTER_LINEAR)
+    return _lock_unmasked(rgb, filled, person)
+
+
+def _lock_unmasked(rgb, filled, person):
+    """Keep original framing: only person-mask pixels may change."""
     out = rgb.copy()
     m = person > 127
+    if filled.shape[:2] != rgb.shape[:2]:
+        filled = cv2.resize(filled, (rgb.shape[1], rgb.shape[0]), interpolation=cv2.INTER_LINEAR)
     out[m] = filled[m]
-    edge = cv2.dilate(person, np.ones((11, 11), np.uint8))
-    edge = cv2.subtract(edge, cv2.erode(person, np.ones((11, 11), np.uint8)))
-    if int(edge.max()) > 0:
-        out = cv2.cvtColor(cv2.inpaint(cv2.cvtColor(out, cv2.COLOR_RGB2BGR), edge, 3, cv2.INPAINT_TELEA), cv2.COLOR_BGR2RGB)
-    out = cv2.cvtColor(cv2.inpaint(cv2.cvtColor(out, cv2.COLOR_RGB2BGR), person, 5, cv2.INPAINT_NS), cv2.COLOR_BGR2RGB)
+    feather = cv2.GaussianBlur(person, (15, 15), 0).astype(np.float32) / 255.0
+    edge = (feather > 0.05) & (feather < 0.95)
+    if np.any(edge):
+        blend = feather[..., None]
+        mixed = filled.astype(np.float32) * blend + rgb.astype(np.float32) * (1.0 - blend)
+        out = np.where(edge[..., None], mixed, out).clip(0, 255).astype(np.uint8)
+    hard = feather < 0.05
+    out[hard] = rgb[hard]
     return out
 
 
 def _composite_fill(rgb, person, fill_rgb):
-    h, w = person.shape
-    fill = cv2.resize(fill_rgb, (w, h), interpolation=cv2.INTER_LINEAR)
-    coverage = float((person > 127).mean())
-    # Dominant subject: generative empty scene is cleaner than a mismatched patch.
-    if coverage >= 0.22:
-        cleaned = _person_mask(fill, PhoneStudioErasePerson._human_session(), grow=12, blur=9)
-        if int(cleaned.max()) > 0:
-            return _multiscale_inpaint(fill, cleaned)
-        return fill
-    out = rgb.copy()
-    m = person > 127
-    out[m] = fill[m]
-    feather = cv2.GaussianBlur(person, (21, 21), 0).astype(np.float32) / 255.0
-    edge = (feather > 0.05) & (feather < 0.95)
-    if np.any(edge):
-        blend = feather[..., None]
-        out = np.where(edge[..., None], fill.astype(np.float32) * blend + rgb.astype(np.float32) * (1.0 - blend), out)
-        out = out.clip(0, 255).astype(np.uint8)
-    return out
+    """Paste fill only inside the person mask; never replace the whole frame."""
+    fill = cv2.resize(fill_rgb, (rgb.shape[1], rgb.shape[0]), interpolation=cv2.INTER_LINEAR)
+    return _lock_unmasked(rgb, fill, person)
 
 
 class PhoneStudioErasePerson:
     _session = None
+    _lama = None
+    _lama_device = None
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -103,6 +140,14 @@ class PhoneStudioErasePerson:
             cls._session = new_session("u2net_human_seg")
         return cls._session
 
+    @classmethod
+    def _lama_model(cls, device, model_path):
+        if cls._lama is None or cls._lama_device != device:
+            cls._lama = torch.jit.load(str(model_path), map_location=device)
+            cls._lama.eval()
+            cls._lama_device = device
+        return cls._lama
+
     def erase(self, image, grow=20, blur=21, fill_image=None):
         if image is None or not hasattr(image, "shape") or image.shape[0] < 1:
             raise ValueError("편집할 이미지가 필요합니다.")
@@ -119,15 +164,13 @@ class PhoneStudioErasePerson:
             rgb = _as_rgb_uint8(image[idx])
             person = _person_mask(rgb, session, grow, blur)
             if int(person.max()) == 0:
-                if fill is not None:
-                    h, w = rgb.shape[:2]
-                    outs.append(torch.from_numpy(cv2.resize(fill, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32) / 255.0))
-                else:
-                    outs.append(image[idx].detach().cpu().float())
+                outs.append(image[idx].detach().cpu().float())
                 continue
             if fill is not None:
                 filled = _composite_fill(rgb, person, fill)
             else:
-                filled = _multiscale_inpaint(rgb, person)
+                filled = _lama_inpaint(rgb, person)
+                if filled is None:
+                    filled = _multiscale_inpaint(rgb, person)
             outs.append(torch.from_numpy(filled.astype(np.float32) / 255.0))
         return (torch.stack(outs, dim=0),)
