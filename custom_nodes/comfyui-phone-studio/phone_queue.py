@@ -50,11 +50,15 @@ def is_enrich_graph(graph):
 
 
 def is_helper_item(item):
-    """Qwen enrich prompts are internal prep — not user-visible studio jobs."""
+    """Internal prep prompts (enrich / bg-ref) are not user-visible studio jobs."""
     extra = item[3] if isinstance(item, (list, tuple)) and len(item) > 3 else {}
     graph = item[2] if isinstance(item, (list, tuple)) and len(item) > 2 else {}
-    if isinstance(extra, dict) and extra.get("phone_studio_helper"):
-        return True
+    if isinstance(extra, dict):
+        if extra.get("phone_studio_helper"):
+            return True
+        brief = str(extra.get("phone_studio_brief") or "")
+        if brief in {"bg-ref-lama", "bg-ref-from-attach"}:
+            return True
     return is_enrich_graph(graph)
 
 

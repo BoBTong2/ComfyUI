@@ -2134,8 +2134,9 @@ function graphFor(k,d){
     return g;
   }
   if(k==='edit'){
-    const eng=editEngine();
-    const source=configs[editConfigKey()]||configs.edit;
+    const eng=d.editEngine||editEngine();
+    const source=configs[EDIT_ENGINES[eng]?.config||editConfigKey()]||configs.edit;
+    if(!source?.graph)throw Error('편집 그래프를 불러오지 못했습니다. 편집 탭을 다시 열어 주세요.');
     const eg=JSON.parse(JSON.stringify(source.graph)), en=i=>eg[i].inputs;
     // Empty background reference preset: return the clean plate as the edit result.
     if(isEditBgRefPreset(d)){
@@ -2199,26 +2200,27 @@ function graphFor(k,d){
     const lora=editLoraName(d);
     if(!editLoraAvailable(lora))
       throw Error('편집 LoRA가 없습니다. models/loras/에 '+lora+' 를 넣으세요.'+(editTask(d)==='general'?' (General Edit 2.0: krea2_general_edit_v2.safetensors 또는 _r128)':''));
-    Object.assign(n(1),{unet_name:d.unet,weight_dtype:d.weightDtype||'default'});
-    n(2).clip_name=d.clipName;n(3).vae_name=d.vaeName;
-    Object.assign(n(4),{lora_name:lora,strength_model:Number(d.loraStrength)});
-    n(5).image=need(d.image,'편집할 이미지');
-    Object.assign(n(7),{ref_boost:Number(d.ref_boost),ref_boost_a:Number(d.ref_boost_a),fit_mode:d.fit_mode,
+    // Mutate eg (engine graph), not the outer image/edit clone from configs[k].
+    Object.assign(en(1),{unet_name:d.unet,weight_dtype:d.weightDtype||'default'});
+    en(2).clip_name=d.clipName;en(3).vae_name=d.vaeName;
+    Object.assign(en(4),{lora_name:lora,strength_model:Number(d.loraStrength)});
+    en(5).image=need(d.image,'편집할 이미지');
+    Object.assign(en(7),{ref_boost:Number(d.ref_boost),ref_boost_a:Number(d.ref_boost_a),fit_mode:d.fit_mode,
       ref_position:d.ref_position,ref_position_a:d.ref_position_a});
-    Object.assign(n(9),{aspect_ratio:migrateEditRatio(d.canvasRatio,editRatios),megapixels:Number(d.megapixels)});
-    Object.assign(n(10),{prompt:need((d.prompt||'').trim(),'편집 지시'),grounding_px:Number(d.grounding_px)});
-    Object.assign(n(11),{prompt:'',grounding_px:Number(d.grounding_px)});
-    Object.assign(n(12),{seed:+d.seed,steps:+d.steps,cfg:+d.cfg,sampler_name:d.sampler,scheduler:d.scheduler,denoise:+d.denoise});
+    Object.assign(en(9),{aspect_ratio:migrateEditRatio(d.canvasRatio,editRatios),megapixels:Number(d.megapixels)});
+    Object.assign(en(10),{prompt:need((d.prompt||'').trim(),'편집 지시'),grounding_px:Number(d.grounding_px)});
+    Object.assign(en(11),{prompt:'',grounding_px:Number(d.grounding_px)});
+    Object.assign(en(12),{seed:+d.seed,steps:+d.steps,cfg:+d.cfg,sampler_name:d.sampler,scheduler:d.scheduler,denoise:+d.denoise});
     const person=d.person||d.image2||filledEditExtraRefs(d)[0]?.file;
     if(person){
-      g['15']={class_type:'LoadImage',inputs:{image:person},_meta:{title:'인물 참조'}};
-      g['16']={class_type:'VAEEncode',inputs:{pixels:['15',0],vae:['3',0]},_meta:{title:'인물 Latent'}};
-      n(7).source_latent_b=['16',0];n(7).source_image_b=['15',0];
-      n(10).image_b=['15',0];n(11).image_b=['15',0];
-      if(!d.ref_position||d.ref_position.startsWith('aligned'))n(7).ref_position='beside (right of target)';
-      if(!d.ref_position_a||d.ref_position_a.startsWith('beside'))n(7).ref_position_a='aligned (trained)';
+      eg['15']={class_type:'LoadImage',inputs:{image:person},_meta:{title:'인물 참조'}};
+      eg['16']={class_type:'VAEEncode',inputs:{pixels:['15',0],vae:['3',0]},_meta:{title:'인물 Latent'}};
+      en(7).source_latent_b=['16',0];en(7).source_image_b=['15',0];
+      en(10).image_b=['15',0];en(11).image_b=['15',0];
+      if(!d.ref_position||d.ref_position.startsWith('aligned'))en(7).ref_position='beside (right of target)';
+      if(!d.ref_position_a||d.ref_position_a.startsWith('beside'))en(7).ref_position_a='aligned (trained)';
     }
-    return g;
+    return eg;
   }
   if(k==='image_h3'){
     Object.assign(n(1),{unet_name:d.unet,weight_dtype:d.weightDtype||'default'});
@@ -2748,7 +2750,8 @@ async function generateLamaBackgroundBase(d){
   };
   applyProjectOutputPrefix(graph);
   const queued=await api('/prompt',{method:'POST',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(60000),
-    body:JSON.stringify({prompt:graph,client_id:uuid(),partial_execution_targets:['9'],extra_data:{phone_studio_brief:'bg-ref-lama'}})});
+    body:JSON.stringify({prompt:graph,client_id:uuid(),partial_execution_targets:['9'],
+      extra_data:{phone_studio_brief:'bg-ref-lama',phone_studio_helper:'bg-ref'}})});
   if(!queued?.prompt_id)throw Error('배경 베이스(LaMa)를 대기열에 넣지 못했습니다.');
   if(prepActive)prepActive.helperPromptId=queued.prompt_id;
   try{
@@ -2788,7 +2791,8 @@ async function generateBackgroundReference(d){
   if(g['8']?.inputs)g['8'].inputs.filename_prefix='FrameStudio/BgRef';
   applyProjectOutputPrefix(g);
   const queued=await api('/prompt',{method:'POST',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(60000),
-    body:JSON.stringify({prompt:g,client_id:uuid(),partial_execution_targets:['8'],extra_data:{phone_studio_brief:'bg-ref-from-attach'}})});
+    body:JSON.stringify({prompt:g,client_id:uuid(),partial_execution_targets:['8'],
+      extra_data:{phone_studio_brief:'bg-ref-from-attach',phone_studio_helper:'bg-ref'}})});
   if(!queued?.prompt_id)throw Error('배경 레퍼런스 생성을 대기열에 넣지 못했습니다.');
   if(prepActive)prepActive.helperPromptId=queued.prompt_id;
   try{
@@ -2973,6 +2977,8 @@ async function runStudioQueuedJob(item){
         ?'캐릭터 시트 생성':studioJobTitle(k,d);
     }
     save();
+    // Drop prep row before refresh so the same job is not counted as 진행 twice.
+    if(prepActive===item)prepActive=null;
     if(mode===jobNoticeMode(item))message(preview?'영문 프롬프트 미리보기를 요청했습니다.':'생성 대기열에 넣었습니다. 다른 화면에서도 진행 상태를 확인할 수 있습니다.');
     poll();refreshQueue();
   }finally{
