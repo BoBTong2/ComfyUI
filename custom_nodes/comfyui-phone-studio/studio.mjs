@@ -262,7 +262,8 @@ function filledH3ExtraRefs(d){
 function filledEditExtraRefs(d){
   // image = edit target (Picture / image_1). Extras: image2… ; Krea2 also accepts legacy person as slot 2.
   const files=[];
-  const max=refMaxFor('edit');
+  const eng=d?.editEngine&&EDIT_ENGINES[d.editEngine]?d.editEngine:editEngine();
+  const max=REF_MAX['edit_'+eng]||1;
   const count=imageRefCount(d,max);
   for(let slot=2;slot<=count;slot++){
     const key=imageRefKey(slot);
@@ -753,6 +754,13 @@ function cancelPrepJob(id){
   }
   return false;
 }
+async function rawComfyQueueBusy(){
+  // /h3studio/status can briefly report a ghost running count after helper jobs finish.
+  try{
+    const q=await api('/queue',{cache:'no-store',signal:AbortSignal.timeout(8000)});
+    return (q.queue_running?.length||0)+(q.queue_pending?.length||0)>0;
+  }catch(err){if(err.offline)throw err;return null}
+}
 async function waitComfyQueueIdle({label='작업',timeoutMs=1800000}={}){
   // Hold until this client can start at the front — menu toggles must not free VRAM early.
   const started=Date.now();
@@ -760,7 +768,12 @@ async function waitComfyQueueIdle({label='작업',timeoutMs=1800000}={}){
     let status=null;
     try{status=await api('/h3studio/status',{cache:'no-store',signal:AbortSignal.timeout(12000)})}
     catch(err){if(err.offline)throw err}
-    if(!(comfyQueueBusy(status)||liveQueueBusy()))return status;
+    let busy=comfyQueueBusy(status);
+    if(busy){
+      const raw=await rawComfyQueueBusy();
+      if(raw===false)busy=false;
+    }
+    if(!(busy||liveQueueBusy()))return status;
     message(label+' · 대기열 앞자리가 되면 시작합니다…');
     await new Promise(resolve=>setTimeout(resolve,1200));
   }
@@ -788,8 +801,11 @@ async function prepareEngineVram({label='모델 메모리',requireIdle=true}={})
     throw Object.assign(Error('PC VRAM 상태를 확인할 수 없습니다. ComfyUI 연결을 확인하세요.'),{cause:err,offline:true});
   }
   if(status?.comfyui?.available!==true)throw Error('PC VRAM 상태를 확인할 수 없습니다.');
-  if(requireIdle&&comfyQueueBusy(status))
-    throw Object.assign(Error('PC가 생성 중입니다. 대기열이 끝난 뒤 다시 시도하세요.'),{code:'COMFYUI_BUSY'});
+  if(requireIdle&&comfyQueueBusy(status)){
+    const raw=await rawComfyQueueBusy();
+    if(raw!==false)
+      throw Object.assign(Error('PC가 생성 중입니다. 대기열이 끝난 뒤 다시 시도하세요.'),{code:'COMFYUI_BUSY'});
+  }
   await unloadWriterIfLoaded();
   // Server-side unload catches weights /free alone can miss on DynamicVRAM, then free twice.
   try{await api('/mobile/prepare-vram',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}',signal:AbortSignal.timeout(60000)})}
@@ -871,7 +887,8 @@ async function openMode(k,{imageEngine,toolsTool:nextTool}={}){
         if(saved?.[key])keep[key]=saved[key];
         if(saved?.[key+'SelectedFile'])keep[key+'SelectedFile']=saved[key+'SelectedFile'];
       }
-      const switched=saved?.engine&&saved.engine!==editEngine();
+      // Missing engine on old drafts must still reset model fields when the menu engine differs.
+      const switched=(saved?.engine||'krea2')!==editEngine();
       drafts.edit={...defaults('edit'),...(switched?{}:saved),...keep,engine:editEngine(),editPreset:normalizeEditPreset({...saved,...keep})};
     }else drafts[k]={...defaults(k),...saved};
     if(drafts[k]?.imagePreset!==undefined)drafts[k].imagePreset=normalizeImageWriterPreset(drafts[k]);
@@ -2086,14 +2103,109 @@ function forceExtendSheetQwen(g){
     }
   }
 }
+async function ensureEditEngineConfig(eng){
+  const key=EDIT_ENGINES[eng]?.config||editConfigKey();
+  if(!configs[key]?.graph)configs[key]=await api('/mobile/config/'+key);
+  if(!configs[key]?.graph)throw Error('편집 그래프를 불러오지 못했습니다. 편집 탭을 다시 열어 주세요.');
+  return configs[key];
+}
 function graphFor(k,d){
   if(k==='sheet'){
     d={...d,preset:presets[0],branch:'1',imageSheetEngine:'qwen',imagePreset:'none',writerBackend:'qwen'};
     k='image';
   }
+  if(d.seedPolicy==='random')d.seed=crypto.getRandomValues(new Uint32Array(1))[0];
+  if(k==='edit'){
+    const eng=d.editEngine||editEngine();
+    const source=configs[EDIT_ENGINES[eng]?.config||editConfigKey()];
+    if(!source?.graph)throw Error('편집 그래프를 불러오지 못했습니다. 편집 탭을 다시 열어 주세요.');
+    const eg=JSON.parse(JSON.stringify(source.graph)), en=i=>eg[i].inputs;
+    // Empty background reference preset: return the clean plate as the edit result.
+    if(isEditBgRefPreset(d)){
+      const saveId=EDIT_ENGINES[eng].save;
+      const fill=need(d.eraseFill||d.image,'배경 레퍼런스');
+      return {
+        '4':{class_type:'LoadImage',inputs:{image:fill},_meta:{title:'빈 배경 레퍼런스'}},
+        [saveId]:{class_type:'SaveImage',inputs:{filename_prefix:'FrameStudio/EditBgRef',images:['4',0]},_meta:{title:'저장'}},
+      };
+    }
+    // Person erase: rembg + generative empty fill (VAE-lock edit cannot clear people).
+    if((eng==='qwen'||eng==='h3')&&(d.useVaeRef===false)&&(isEditEraseIntent(d.prompt)||isEditEraseIntent(d.english))){
+      const saveId=EDIT_ENGINES[eng].save;
+      const prefix=(source.graph?.[saveId]?.inputs?.filename_prefix)||(eng==='h3'?'FrameStudio/EditH3':'FrameStudio/EditQwen');
+      const erase={
+        '4':{class_type:'LoadImage',inputs:{image:need(d.image,'편집할 이미지')},_meta:{title:'편집할 이미지'}},
+        '50':{class_type:'PhoneStudioErasePerson',inputs:{image:['4',0],grow:36,blur:25},_meta:{title:'인물 제거 · 배경 레퍼런스 합성'}},
+        [saveId]:{class_type:'SaveImage',inputs:{filename_prefix:prefix,images:['50',0]},_meta:{title:'저장'}},
+      };
+      if(d.eraseFill){
+        erase['51']={class_type:'LoadImage',inputs:{image:d.eraseFill},_meta:{title:'배경 레퍼런스'}};
+        erase['50'].inputs.fill_image=['51',0];
+      }
+      return erase;
+    }
+    if(eng==='qwen'){
+      // Phone edit UI has no Qwen file picker — always use the edit_qwen template models.
+      // Stale Krea draft.unet/clip after an engine switch must not ride into this graph.
+      Object.assign(en(1),{weight_dtype:d.weightDtype||en(1).weight_dtype||'default'});
+      en(4).image=need(d.image,'편집할 이미지');
+      Object.assign(en(5),{prompt:need((d.prompt||'').trim(),'편집 지시'),negative_prompt:'',resolution:Number(d.resolution||0)});
+      for(const key of Object.keys(en(5)))if(key.startsWith('images.'))delete en(5)[key];
+      en(5)['images.image_1']=['4',0];
+      // VAE ref latents lock source pixels — disable for erase/background-only edits.
+      if(d.useVaeRef===false)delete en(5).vae;else en(5).vae=['3',0];
+      filledEditExtraRefs(d).forEach((ref,idx)=>{
+        const n=idx+2,loadId=String(100+n);
+        eg[loadId]={class_type:'LoadImage',inputs:{image:ref.file},_meta:{title:'참조 image_'+n}};
+        en(5)['images.image_'+n]=[loadId,0];
+      });
+      Object.assign(en(6),{seed:+d.seed,steps:+d.steps,cfg:+d.cfg,sampler_name:d.sampler,scheduler:d.scheduler,denoise:+d.denoise});
+      return eg;
+    }
+    if(eng==='h3'){
+      Object.assign(en(1),{weight_dtype:d.weightDtype||en(1).weight_dtype||'default'});
+      en(2).device='cpu';
+      en(4).image=need(d.image,'편집할 이미지');
+      let h3EditPrompt=need((d.prompt||'').trim(),'편집 지시');
+      if(!/^edit\s*<picture\s*1\s*>/i.test(h3EditPrompt))h3EditPrompt='Edit <Picture 1>: '+h3EditPrompt;
+      Object.assign(en(5),{prompt:h3EditPrompt,width:0,height:0});
+      for(const key of Object.keys(en(5)))if(key.startsWith('images.'))delete en(5)[key];
+      en(5)['images.image_1']=['4',0];
+      if(d.useVaeRef===false)delete en(5).vae;else en(5).vae=['3',0];
+      filledEditExtraRefs(d).forEach((ref,idx)=>{
+        const picture=idx+2,loadId=String(100+picture);
+        eg[loadId]={class_type:'LoadImage',inputs:{image:ref.file},_meta:{title:'Picture '+picture}};
+        en(5)['images.image_'+picture]=[loadId,0];
+      });
+      Object.assign(en(7),{seed:+d.seed,steps:+d.steps,cfg:+d.cfg,sampler_name:d.sampler,scheduler:d.scheduler,denoise:+d.denoise});
+      return eg;
+    }
+    const lora=editLoraName(d);
+    if(!editLoraAvailable(lora))
+      throw Error('편집 LoRA가 없습니다. models/loras/에 '+lora+' 를 넣으세요.'+(editTask(d)==='general'?' (General Edit 2.0: krea2_general_edit_v2.safetensors 또는 _r128)':''));
+    Object.assign(en(1),{unet_name:d.unet||en(1).unet_name,weight_dtype:d.weightDtype||en(1).weight_dtype||'default'});
+    en(2).clip_name=d.clipName||en(2).clip_name;en(3).vae_name=d.vaeName||en(3).vae_name;
+    Object.assign(en(4),{lora_name:lora,strength_model:Number(d.loraStrength)});
+    en(5).image=need(d.image,'편집할 이미지');
+    Object.assign(en(7),{ref_boost:Number(d.ref_boost),ref_boost_a:Number(d.ref_boost_a),fit_mode:d.fit_mode,
+      ref_position:d.ref_position,ref_position_a:d.ref_position_a});
+    Object.assign(en(9),{aspect_ratio:migrateEditRatio(d.canvasRatio,editRatios),megapixels:Number(d.megapixels)});
+    Object.assign(en(10),{prompt:need((d.prompt||'').trim(),'편집 지시'),grounding_px:Number(d.grounding_px)});
+    Object.assign(en(11),{prompt:'',grounding_px:Number(d.grounding_px)});
+    Object.assign(en(12),{seed:+d.seed,steps:+d.steps,cfg:+d.cfg,sampler_name:d.sampler,scheduler:d.scheduler,denoise:+d.denoise});
+    const person=d.person||d.image2||filledEditExtraRefs(d)[0]?.file;
+    if(person){
+      eg['15']={class_type:'LoadImage',inputs:{image:person},_meta:{title:'인물 참조'}};
+      eg['16']={class_type:'VAEEncode',inputs:{pixels:['15',0],vae:['3',0]},_meta:{title:'인물 Latent'}};
+      en(7).source_latent_b=['16',0];en(7).source_image_b=['15',0];
+      en(10).image_b=['15',0];en(11).image_b=['15',0];
+      if(!d.ref_position||d.ref_position.startsWith('aligned'))en(7).ref_position='beside (right of target)';
+      if(!d.ref_position_a||d.ref_position_a.startsWith('beside'))en(7).ref_position_a='aligned (trained)';
+    }
+    return eg;
+  }
   const source=k==='tools'?(configs.tools||configs.face_fix):(k==='image'?configs.image:configs[k]);
   const g=JSON.parse(JSON.stringify(source.graph)), n=i=>g[i].inputs;
-  if(d.seedPolicy==='random')d.seed=crypto.getRandomValues(new Uint32Array(1))[0];
   if(k==='tools'){
     n(260).video=need(d.video,'고칠 영상');
     n(260).frame_load_cap=Math.max(0,Number(d.frameCap)||0);
@@ -2149,95 +2261,6 @@ function graphFor(k,d){
       n(164)['ref_images.ref_image_'+ref.refIndex]=[resizeB,0];
     });
     return g;
-  }
-  if(k==='edit'){
-    const eng=d.editEngine||editEngine();
-    const source=configs[EDIT_ENGINES[eng]?.config||editConfigKey()]||configs.edit;
-    if(!source?.graph)throw Error('편집 그래프를 불러오지 못했습니다. 편집 탭을 다시 열어 주세요.');
-    const eg=JSON.parse(JSON.stringify(source.graph)), en=i=>eg[i].inputs;
-    // Empty background reference preset: return the clean plate as the edit result.
-    if(isEditBgRefPreset(d)){
-      const saveId=EDIT_ENGINES[eng].save;
-      const fill=need(d.eraseFill||d.image,'배경 레퍼런스');
-      return {
-        '4':{class_type:'LoadImage',inputs:{image:fill},_meta:{title:'빈 배경 레퍼런스'}},
-        [saveId]:{class_type:'SaveImage',inputs:{filename_prefix:'FrameStudio/EditBgRef',images:['4',0]},_meta:{title:'저장'}},
-      };
-    }
-    // Person erase: rembg + generative empty fill (VAE-lock edit cannot clear people).
-    if((eng==='qwen'||eng==='h3')&&(d.useVaeRef===false)&&(isEditEraseIntent(d.prompt)||isEditEraseIntent(d.english))){
-      const saveId=EDIT_ENGINES[eng].save;
-      const prefix=(source.graph?.[saveId]?.inputs?.filename_prefix)||(eng==='h3'?'FrameStudio/EditH3':'FrameStudio/EditQwen');
-      const erase={
-        '4':{class_type:'LoadImage',inputs:{image:need(d.image,'편집할 이미지')},_meta:{title:'편집할 이미지'}},
-        '50':{class_type:'PhoneStudioErasePerson',inputs:{image:['4',0],grow:36,blur:25},_meta:{title:'인물 제거 · 배경 레퍼런스 합성'}},
-        [saveId]:{class_type:'SaveImage',inputs:{filename_prefix:prefix,images:['50',0]},_meta:{title:'저장'}},
-      };
-      if(d.eraseFill){
-        erase['51']={class_type:'LoadImage',inputs:{image:d.eraseFill},_meta:{title:'배경 레퍼런스'}};
-        erase['50'].inputs.fill_image=['51',0];
-      }
-      return erase;
-    }
-    if(eng==='qwen'){
-      Object.assign(en(1),{unet_name:d.unet,weight_dtype:d.weightDtype||'default'});
-      en(2).clip_name=d.clipName;en(3).vae_name=d.vaeName;
-      en(4).image=need(d.image,'편집할 이미지');
-      Object.assign(en(5),{prompt:need((d.prompt||'').trim(),'편집 지시'),negative_prompt:'',resolution:Number(d.resolution||0)});
-      for(const key of Object.keys(en(5)))if(key.startsWith('images.'))delete en(5)[key];
-      en(5)['images.image_1']=['4',0];
-      // VAE ref latents lock source pixels — disable for erase/background-only edits.
-      if(d.useVaeRef===false)delete en(5).vae;else en(5).vae=['3',0];
-      filledEditExtraRefs(d).forEach((ref,idx)=>{
-        const n=idx+2,loadId=String(100+n);
-        eg[loadId]={class_type:'LoadImage',inputs:{image:ref.file},_meta:{title:'참조 image_'+n}};
-        en(5)['images.image_'+n]=[loadId,0];
-      });
-      Object.assign(en(6),{seed:+d.seed,steps:+d.steps,cfg:+d.cfg,sampler_name:d.sampler,scheduler:d.scheduler,denoise:+d.denoise});
-      return eg;
-    }
-    if(eng==='h3'){
-      Object.assign(en(1),{unet_name:d.unet,weight_dtype:d.weightDtype||'default'});
-      en(2).clip_name=d.clipName;en(2).device='cpu';en(3).vae_name=d.vaeName;
-      en(4).image=need(d.image,'편집할 이미지');
-      let h3EditPrompt=need((d.prompt||'').trim(),'편집 지시');
-      if(!/^edit\s*<picture\s*1\s*>/i.test(h3EditPrompt))h3EditPrompt='Edit <Picture 1>: '+h3EditPrompt;
-      Object.assign(en(5),{prompt:h3EditPrompt,width:0,height:0});
-      for(const key of Object.keys(en(5)))if(key.startsWith('images.'))delete en(5)[key];
-      en(5)['images.image_1']=['4',0];
-      if(d.useVaeRef===false)delete en(5).vae;else en(5).vae=['3',0];
-      filledEditExtraRefs(d).forEach((ref,idx)=>{
-        const picture=idx+2,loadId=String(100+picture);
-        eg[loadId]={class_type:'LoadImage',inputs:{image:ref.file},_meta:{title:'Picture '+picture}};
-        en(5)['images.image_'+picture]=[loadId,0];
-      });
-      Object.assign(en(7),{seed:+d.seed,steps:+d.steps,cfg:+d.cfg,sampler_name:d.sampler,scheduler:d.scheduler,denoise:+d.denoise});
-      return eg;
-    }
-    const lora=editLoraName(d);
-    if(!editLoraAvailable(lora))
-      throw Error('편집 LoRA가 없습니다. models/loras/에 '+lora+' 를 넣으세요.'+(editTask(d)==='general'?' (General Edit 2.0: krea2_general_edit_v2.safetensors 또는 _r128)':''));
-    // Mutate eg (engine graph), not the outer image/edit clone from configs[k].
-    Object.assign(en(1),{unet_name:d.unet,weight_dtype:d.weightDtype||'default'});
-    en(2).clip_name=d.clipName;en(3).vae_name=d.vaeName;
-    Object.assign(en(4),{lora_name:lora,strength_model:Number(d.loraStrength)});
-    en(5).image=need(d.image,'편집할 이미지');
-    Object.assign(en(7),{ref_boost:Number(d.ref_boost),ref_boost_a:Number(d.ref_boost_a),fit_mode:d.fit_mode,
-      ref_position:d.ref_position,ref_position_a:d.ref_position_a});
-    Object.assign(en(9),{aspect_ratio:migrateEditRatio(d.canvasRatio,editRatios),megapixels:Number(d.megapixels)});
-    Object.assign(en(10),{prompt:need((d.prompt||'').trim(),'편집 지시'),grounding_px:Number(d.grounding_px)});
-    Object.assign(en(11),{prompt:'',grounding_px:Number(d.grounding_px)});
-    Object.assign(en(12),{seed:+d.seed,steps:+d.steps,cfg:+d.cfg,sampler_name:d.sampler,scheduler:d.scheduler,denoise:+d.denoise});
-    const person=d.person||d.image2||filledEditExtraRefs(d)[0]?.file;
-    if(person){
-      eg['15']={class_type:'LoadImage',inputs:{image:person},_meta:{title:'인물 참조'}};
-      eg['16']={class_type:'VAEEncode',inputs:{pixels:['15',0],vae:['3',0]},_meta:{title:'인물 Latent'}};
-      en(7).source_latent_b=['16',0];en(7).source_image_b=['15',0];
-      en(10).image_b=['15',0];en(11).image_b=['15',0];
-      if(!d.ref_position||d.ref_position.startsWith('aligned'))en(7).ref_position='beside (right of target)';
-      if(!d.ref_position_a||d.ref_position_a.startsWith('beside'))en(7).ref_position_a='aligned (trained)';
-    }
-    return eg;
   }
   if(k==='image_h3'){
     Object.assign(n(1),{unet_name:d.unet,weight_dtype:d.weightDtype||'default'});
@@ -2724,6 +2747,15 @@ function editEnrichSystem(d){
     :'';
   return [base,presetNote,erase].filter(Boolean).join('\n');
 }
+function textFromJobOutputs(outputs,nodeIds){
+  for(const id of nodeIds){
+    const out=outputs?.[id];
+    if(!out)continue;
+    if(Array.isArray(out.text)&&out.text[0])return String(out.text[0]).trim();
+    if(Array.isArray(out.string)&&out.string[0])return String(out.string[0]).trim();
+  }
+  return '';
+}
 async function awaitJobNodeText(promptId,nodeIds,timeoutMs=240000){
   const started=Date.now();
   while(Date.now()-started<timeoutMs){
@@ -2738,12 +2770,14 @@ async function awaitJobNodeText(promptId,nodeIds,timeoutMs=240000){
     if(job.status==='failed')throw Error(job.execution_error?.exception_message||'영문 정리에 실패했습니다.');
     if(job.status==='cancelled')throw Error('영문 정리가 취소됐습니다.');
     if(job.status==='completed'){
-      for(const id of nodeIds){
-        const out=job.outputs?.[id];
-        if(!out)continue;
-        if(Array.isArray(out.text)&&out.text[0])return String(out.text[0]).trim();
-        if(Array.isArray(out.string)&&out.string[0])return String(out.string[0]).trim();
-      }
+      const fromJob=textFromJobOutputs(job.outputs,nodeIds);
+      if(fromJob)return fromJob;
+      // Jobs API can briefly omit PreviewAny text; history still has the enrich output.
+      try{
+        const hist=await api('/history/'+encodeURIComponent(promptId),{cache:'no-store',signal:AbortSignal.timeout(12000)});
+        const fromHist=textFromJobOutputs(hist?.[promptId]?.outputs,nodeIds);
+        if(fromHist)return fromHist;
+      }catch{}
       throw Error('영문 정리 결과를 읽지 못했습니다.');
     }
   }
@@ -3008,8 +3042,9 @@ async function runStudioQueuedJob(item){
     const brief=(k==='edit'&&isEditBgRefPreset(d)?'빈 배경 레퍼런스':d.prompt)
       ||(k==='image'&&(d.fixedConditions||d.image))||(k==='image_h3'&&d.sheet)||'';
     const eng=d.editEngine||editEngine();
+    if(k==='edit')await ensureEditEngineConfig(eng);
     const targets=k==='image'?(preview?['65']:['9','65']):k==='image_h3'?['9']:k==='edit'?[EDIT_ENGINES[eng].save]:k==='tools'?['192']:({video:['29'],extend:['14','37','39']})[k];
-    const graph=graphFor(k,k==='edit'?{...d,editPreset:normalizeEditPreset(d),prompt:isEditBgRefPreset(d)?'':(d.english||d.prompt)}:d);
+    const graph=graphFor(k,k==='edit'?{...d,editEngine:eng,editPreset:normalizeEditPreset(d),prompt:isEditBgRefPreset(d)?'':(d.english||d.prompt)}:d);
     if(k==='image'&&d.english&&normalizeWriterBackend(d)==='gemma4')injectPrewrittenImagePrompt(graph,d,d.english);
     if((k==='video'||k==='extend')&&d.queueWriter)await attachQueuedWriter(graph,k,d);
     applyProjectOutputPrefix(graph);
