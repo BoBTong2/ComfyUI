@@ -3558,41 +3558,164 @@ function archivedJobMedia(job){
   }
   return items;
 }
+const PC_HISTORY_USERDATA='phone_studio_pc_history%2Findex.json';
+const PC_HISTORY_CAP=500;
+function pcHistorySynthetic(job){
+  if(!job?.workflow_prompt)return null;
+  return {workflow:{prompt:job.workflow_prompt},outputs:job.output_text||{}};
+}
+async function readPcHistoryStore(){
+  try{
+    const response=await fetch('/userdata/'+PC_HISTORY_USERDATA,{cache:'no-store',signal:AbortSignal.timeout(15000)});
+    if(!response.ok)return {version:1,jobs:[]};
+    const data=await response.json();
+    return {version:1,jobs:Array.isArray(data?.jobs)?data.jobs:[]};
+  }catch{return {version:1,jobs:[]}}
+}
+async function writePcHistoryStore(store){
+  const body=JSON.stringify({version:1,updated:Date.now(),jobs:store.jobs||[]});
+  const response=await fetch('/userdata/'+PC_HISTORY_USERDATA+'?overwrite=true',{
+    method:'POST',body,headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(30000)});
+  if(!response.ok)throw Error('PC 기록 저장에 실패했습니다.');
+  return store;
+}
+function mergePcHistoryJobs(existing,incoming){
+  const byId=new Map();
+  for(const job of existing||[]){
+    if(job?.id)byId.set(job.id,job);
+  }
+  for(const job of incoming||[]){
+    if(!job?.id)continue;
+    const prev=byId.get(job.id)||{};
+    byId.set(job.id,{
+      ...prev,
+      ...job,
+      persisted:true,
+      workflow_prompt:job.workflow_prompt||prev.workflow_prompt||null,
+      output_text:job.output_text||prev.output_text||{},
+      archived_outputs:(job.archived_outputs&&job.archived_outputs.length)?job.archived_outputs:(prev.archived_outputs||[]),
+      preview_output:job.preview_output||prev.preview_output||null,
+    });
+  }
+  return [...byId.values()]
+    .sort((a,b)=>(b.execution_end_time||b.create_time||0)-(a.execution_end_time||a.create_time||0))
+    .slice(0,PC_HISTORY_CAP);
+}
+async function syncPcHistoryStore(jobs){
+  const current=await readPcHistoryStore();
+  const merged=mergePcHistoryJobs(current.jobs,jobs);
+  await writePcHistoryStore({version:1,jobs:merged});
+  return merged;
+}
+async function fetchPcHistoryPage({limit=24,offset=0}={}){
+  try{
+    const page=await api('/mobile/pc-history?'+new URLSearchParams({limit:String(limit),offset:String(offset)}),{cache:'no-store',signal:AbortSignal.timeout(20000)});
+    if(Array.isArray(page?.jobs)){
+      await syncPcHistoryStore(page.jobs);
+      return page;
+    }
+  }catch{/* route may be unavailable until the custom node process reloads */}
+  // Linked userdata store — survives Comfy restart and /api/jobs wipe.
+  let storeJobs=(await readPcHistoryStore()).jobs||[];
+  if(!storeJobs.length||offset===0){
+    try{
+      const recent=await api('/mobile/recent-results?'+new URLSearchParams({days:'30',limit:'200',offset:'0'}),{cache:'no-store',signal:AbortSignal.timeout(20000)});
+      storeJobs=await syncPcHistoryStore(recent.jobs||[]);
+    }catch{/* keep whatever is already in the store */}
+  }
+  const total=storeJobs.length;
+  const jobs=storeJobs.slice(offset,offset+limit);
+  return {
+    store:'phone_studio_pc_history',
+    jobs,
+    pagination:{offset,limit,total,has_more:offset+jobs.length<total},
+  };
+}
+async function resolveCompletedJob(job){
+  if(job?.persisted&&(job.workflow_prompt||(job.archived_outputs||[]).length||job.preview_output))return job;
+  try{
+    const stored=await api('/mobile/pc-history/'+encodeURIComponent(job.id),{cache:'no-store',signal:AbortSignal.timeout(12000)});
+    if(stored?.id)return {...job,...stored,persisted:true};
+  }catch{/* fall through */}
+  const store=await readPcHistoryStore();
+  const hit=(store.jobs||[]).find(j=>j.id===job.id);
+  if(hit)return {...job,...hit,persisted:true};
+  return job;
+}
 async function fillCompletedJob(contents,job){
   contents.textContent='결과를 불러오는 중…';
+  const archived=await resolveCompletedJob(job);
+  const own=jobs.find(j=>j.id===archived.id);
+  // Prefer the durable PC history store over ephemeral /api/jobs.
+  if(archived.persisted&&(archived.workflow_prompt||archivedJobMedia(archived).length)){
+    if(!contents.isConnected)return;
+    const items=archivedJobMedia(archived);
+    let settings=null,english=own?.english||'';
+    const synthetic=pcHistorySynthetic(archived);
+    if(synthetic){
+      try{
+        settings=jobSettings(synthetic);
+        if(!english&&Array.isArray((archived.output_text||{})['65']?.text))
+          english=archived.output_text['65'].text.join('\n');
+      }catch{/* media-only fallback */}
+    }
+    contents.replaceChildren();
+    for(const item of items)resultItem(contents,item,archived.id);
+    if(!items.length&&!english&&!settings?.prompts?.length)contents.textContent='이 작업에 표시할 사진이나 영상이 없습니다.';
+    resultDetails(contents,settings,english);
+    return;
+  }
   try{
-    const full=await api('/api/jobs/'+encodeURIComponent(job.id));
-    const own=jobs.find(j=>j.id===job.id),graph=full.workflow?.prompt;
+    const full=await api('/api/jobs/'+encodeURIComponent(archived.id));
+    const graph=full.workflow?.prompt;
     const continuation=['SaveVideo','H3ContinuationSaveVideo'].includes(graph?.['39']?.class_type)&&graph?.['38']?.class_type==='ConcatenateVideo';
     const items=jobMedia(full.outputs,own?.k||(continuation?'extend':undefined));
     if(!contents.isConnected)return;
     contents.replaceChildren();
     const english=own?.english||(Array.isArray(full.outputs?.['65']?.text)?full.outputs['65'].text.join('\n'):'');
-    for(const item of items)resultItem(contents,item,job.id);
+    for(const item of items)resultItem(contents,item,archived.id);
     const settings=full.workflow?.prompt?jobSettings(full):own?.settings;
     if(!items.length&&!english&&!settings?.prompts?.length)contents.textContent='이 작업에 표시할 사진이나 영상이 없습니다.';
     resultDetails(contents,settings,english);
-  }catch(e){
-    const items=archivedJobMedia(job);
-    if(!contents.isConnected)return;
-    let settings=null;
-    let english='';
-    if(job.persisted&&job.workflow_prompt){
-      try{
-        const synthetic={workflow:{prompt:job.workflow_prompt},outputs:job.output_text||{}};
-        settings=jobSettings(synthetic);
-        english=Array.isArray((job.output_text||{})['65']?.text)?(job.output_text['65'].text.join('\n')):'';
-      }catch{/* keep media fallback */}
+    if(full.workflow?.prompt){
+      void syncPcHistoryStore([{
+        id:archived.id,
+        status:'completed',
+        title:archived.title||recentJobTitle(archived),
+        brief:archived.brief||'',
+        create_time:archived.create_time||Date.now(),
+        execution_end_time:archived.execution_end_time||Date.now(),
+        outputs_count:items.length,
+        preview_output:archived.preview_output||null,
+        archived_outputs:archived.archived_outputs||[],
+        workflow_prompt:full.workflow.prompt,
+        output_text:_compactJobText(full.outputs),
+        persisted:true,
+      }]).catch(()=>{});
     }
-    if(items.length||settings?.prompts?.length){
+  }catch(e){
+    const items=archivedJobMedia(archived);
+    if(!contents.isConnected)return;
+    if(items.length){
       contents.replaceChildren();
-      for(const item of items)resultItem(contents,item,job.id);
-      resultDetails(contents,settings,english);
-      contents.append(el('p','PC 작업 기록이 사라져 보관된 결과/설정 스냅샷을 표시합니다.','hint'));
+      for(const item of items)resultItem(contents,item,archived.id);
+      contents.append(el('p','설정 스냅샷은 아직 없고 보관된 미리보기만 있습니다.','hint'));
       return;
     }
     contents.textContent=e.message+' · 저장된 사진이나 영상에서도 파일을 확인할 수 있습니다.';
   }
+}
+function _compactJobText(outputs){
+  const payload={};
+  if(!outputs||typeof outputs!=='object')return payload;
+  for(const [nodeId,nodeOutputs] of Object.entries(outputs)){
+    if(!nodeOutputs||typeof nodeOutputs!=='object')continue;
+    const lines=nodeOutputs.text;
+    if(!Array.isArray(lines))continue;
+    const text=lines.filter(line=>typeof line==='string'&&line.trim());
+    if(text.length)payload[nodeId]={text};
+  }
+  return payload;
 }
 function fillFailedJob(contents,job){
   const err=job.execution_error||{};
@@ -3621,21 +3744,25 @@ function openCompleted(){
     await fillCompletedJob(contents,job);
   }
   async function load(){
-    if(busy)return;busy=true;more.disabled=refresh.disabled=true;status.textContent='과거 완료 기록을 불러오는 중…';
+    if(busy)return;busy=true;more.disabled=refresh.disabled=true;status.textContent='PC 보관 기록을 불러오는 중…';
     try{
-      const page=await api('/api/jobs?'+new URLSearchParams({status:'completed',sort_by:'created_at',sort_order:'desc',offset,limit:24}));
+      // Linked to phone_studio_pc_history — not Comfy's ephemeral /api/jobs list.
+      const page=await fetchPcHistoryPage({limit:24,offset});
       if(!list.isConnected)return;
-      for(const job of page.jobs){
-        if(!job.outputs_count||seen.has(job.id))continue;seen.add(job.id);
+      for(const job of page.jobs||[]){
+        if(job.status==='completed'&&!job.outputs_count&&!job.preview_output&&!(job.archived_outputs||[]).length)continue;
+        if(seen.has(job.id))continue;seen.add(job.id);
         const row=button('',()=>inspect(job,row)),caption=el('span');
         row.className='completed-row';
+        if(job.status==='failed')row.classList.add('is-failed');
         const when=job.execution_end_time||job.create_time;
-        caption.append(el('strong',recentJobTitle(job)),
-          el('small',[when?new Date(when).toLocaleString('ko',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}):'','결과 '+job.outputs_count+'개',job.id.slice(0,8)].filter(Boolean).join(' · ')));
+        caption.append(el('strong',job.title||recentJobTitle(job)),
+          el('small',[when?new Date(when).toLocaleString('ko',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}):'',
+            job.status==='failed'?'실패':('결과 '+(job.outputs_count||0)+'개'),job.id.slice(0,8)].filter(Boolean).join(' · ')));
         row.append(jobThumbCover(job),caption);list.append(row);
       }
-      offset+=page.jobs.length;more.hidden=!page.pagination.has_more||!page.jobs.length;more.textContent='이전 작업 더 보기';
-      status.textContent=list.childElementCount?'':'현재 PC 작업 기록에 결과가 없습니다. 저장된 파일은 위에서 열 수 있습니다.';
+      offset+=(page.jobs||[]).length;more.hidden=!page.pagination?.has_more||!(page.jobs||[]).length;more.textContent='이전 작업 더 보기';
+      status.textContent=list.childElementCount?'PC 보관 저장소와 연결된 기록입니다.':'PC 보관 기록에 결과가 없습니다. 저장된 파일은 위에서 열 수 있습니다.';
       return true;
     }catch(e){status.textContent=e.message;more.hidden=false;more.textContent='다시 불러오기'}
     finally{busy=false;more.disabled=refresh.disabled=false}
@@ -3979,6 +4106,8 @@ async function refreshRecentResults(){
     const page=await api('/mobile/recent-results?'+new URLSearchParams({days,limit:String(limit),offset:'0'}),{cache:'no-store',signal:AbortSignal.timeout(12000)});
     if(!section.isConnected)return;
     const rows=page.jobs||[];
+    // Keep the separate PC history store linked whenever the recent strip refreshes.
+    void syncPcHistoryStore(rows).catch(()=>{});
     const snapshot=JSON.stringify([days,rows.map(j=>[j.id,j.status,j.execution_end_time,j.preview_output?.filename,j.execution_error?.exception_message])]);
     if(list.dataset.snapshot!==snapshot){
       list.replaceChildren();list.dataset.snapshot=snapshot;

@@ -16,6 +16,9 @@ from comfy_execution.progress import NodeState, get_progress_state
 DAY_MS = 24 * 60 * 60 * 1000
 ALLOWED_DAYS = {3, 7, 30}
 RETENTION_DAYS = 31
+# Dedicated PC history store — not purged with the short recent-results window,
+# and not tied to Comfy's ephemeral /api/jobs memory.
+PC_HISTORY_CAP = 2000
 
 
 def _sheet_qwen(graph):
@@ -108,8 +111,11 @@ def results_db_path():
     return Path(folder_paths.get_user_directory()) / "phone_studio_recent.sqlite3"
 
 
-def results_db():
-    db = sqlite3.connect(results_db_path())
+def pc_history_db_path():
+    return Path(folder_paths.get_user_directory()) / "phone_studio_pc_history.sqlite3"
+
+
+def _ensure_results_schema(db):
     db.execute(
         """CREATE TABLE IF NOT EXISTS results
            (id TEXT PRIMARY KEY,
@@ -131,6 +137,17 @@ def results_db():
     if "output_text_json" not in columns:
         db.execute("ALTER TABLE results ADD COLUMN output_text_json TEXT")
     db.execute("CREATE INDEX IF NOT EXISTS results_ended ON results(ended DESC, id DESC)")
+
+
+def results_db():
+    db = sqlite3.connect(results_db_path())
+    _ensure_results_schema(db)
+    return db
+
+
+def pc_history_db():
+    db = sqlite3.connect(pc_history_db_path())
+    _ensure_results_schema(db)
     return db
 
 
@@ -220,35 +237,48 @@ def _job_row_from_history(prompt_id, history_item):
     }
 
 
+def _upsert_into(db, row):
+    db.execute(
+        """INSERT INTO results
+           (id, status, title, brief, create_time, ended, outputs_count, preview_json, outputs_json, error_json, workflow_prompt_json, output_text_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             status=excluded.status,
+             title=excluded.title,
+             brief=excluded.brief,
+             create_time=excluded.create_time,
+             ended=excluded.ended,
+             outputs_count=excluded.outputs_count,
+             preview_json=excluded.preview_json,
+             outputs_json=excluded.outputs_json,
+             error_json=excluded.error_json,
+             workflow_prompt_json=COALESCE(excluded.workflow_prompt_json, results.workflow_prompt_json),
+             output_text_json=COALESCE(excluded.output_text_json, results.output_text_json)""",
+        (
+            row["id"], row["status"], row.get("title"), row.get("brief"),
+            row.get("create_time"), row["ended"], row.get("outputs_count") or 0,
+            row.get("preview_json"), row.get("outputs_json"), row.get("error_json"),
+            row.get("workflow_prompt_json"), row.get("output_text_json"),
+        ),
+    )
+
+
 def upsert_result(row):
     if not row or not row.get("id"):
         return
     with closing(results_db()) as db, db:
-        db.execute(
-            """INSERT INTO results
-               (id, status, title, brief, create_time, ended, outputs_count, preview_json, outputs_json, error_json, workflow_prompt_json, output_text_json)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT(id) DO UPDATE SET
-                 status=excluded.status,
-                 title=excluded.title,
-                 brief=excluded.brief,
-                 create_time=excluded.create_time,
-                 ended=excluded.ended,
-                 outputs_count=excluded.outputs_count,
-                 preview_json=excluded.preview_json,
-                 outputs_json=excluded.outputs_json,
-                 error_json=excluded.error_json,
-                 workflow_prompt_json=excluded.workflow_prompt_json,
-                 output_text_json=excluded.output_text_json""",
-            (
-                row["id"], row["status"], row.get("title"), row.get("brief"),
-                row.get("create_time"), row["ended"], row.get("outputs_count") or 0,
-                row.get("preview_json"), row.get("outputs_json"), row.get("error_json"),
-                row.get("workflow_prompt_json"), row.get("output_text_json"),
-            ),
-        )
+        _upsert_into(db, row)
         cutoff = int(time.time() * 1000) - RETENTION_DAYS * DAY_MS
         db.execute("DELETE FROM results WHERE ended < ?", (cutoff,))
+    # Separate durable PC history — survives Comfy restart and recent-list rewrites.
+    with closing(pc_history_db()) as db, db:
+        _upsert_into(db, row)
+        # Soft cap only; never wipe the whole store when /api/jobs resets.
+        ids = [r[0] for r in db.execute(
+            "SELECT id FROM results ORDER BY ended DESC, id DESC"
+        ).fetchall()]
+        for old_id in ids[PC_HISTORY_CAP:]:
+            db.execute("DELETE FROM results WHERE id=?", (old_id,))
 
 
 def save_failure(item, messages):
@@ -399,6 +429,20 @@ def purge_enrich_results():
                 db.execute("DELETE FROM results WHERE id=?", (prompt_id,))
 
 
+def _filter_visible_jobs(rows):
+    jobs = []
+    for row in rows:
+        job = row_to_job(row)
+        if is_enrich_graph(job.get("workflow_prompt")):
+            continue
+        if job.get("title") == "PreviewAny" and not job.get("outputs_count"):
+            preview = job.get("preview_output") or {}
+            if preview.get("mediaType") == "text":
+                continue
+        jobs.append(job)
+    return jobs
+
+
 def query_recent_results(days, limit, offset=0):
     days = days if days in ALLOWED_DAYS else 3
     limit = max(1, min(int(limit), 200))
@@ -412,16 +456,7 @@ def query_recent_results(days, limit, offset=0):
                ORDER BY ended DESC, id DESC""",
             (since,),
         ).fetchall()
-    jobs = []
-    for row in rows:
-        job = row_to_job(row)
-        if is_enrich_graph(job.get("workflow_prompt")):
-            continue
-        if job.get("title") == "PreviewAny" and not job.get("outputs_count"):
-            preview = job.get("preview_output") or {}
-            if preview.get("mediaType") == "text":
-                continue
-        jobs.append(job)
+    jobs = _filter_visible_jobs(rows)
     total = len(jobs)
     page = jobs[offset:offset + limit]
     return {
@@ -434,6 +469,72 @@ def query_recent_results(days, limit, offset=0):
             "has_more": offset + len(page) < total,
         },
     }
+
+
+def seed_pc_history_from_recent():
+    """Copy durable rows from the short recent DB into the separate PC history store."""
+    with closing(results_db()) as src:
+        src.row_factory = sqlite3.Row
+        rows = src.execute("SELECT * FROM results").fetchall()
+    if not rows:
+        return 0
+    copied = 0
+    with closing(pc_history_db()) as dst, dst:
+        for row in rows:
+            _upsert_into(dst, dict(row))
+            copied += 1
+        ids = [r[0] for r in dst.execute(
+            "SELECT id FROM results ORDER BY ended DESC, id DESC"
+        ).fetchall()]
+        for old_id in ids[PC_HISTORY_CAP:]:
+            dst.execute("DELETE FROM results WHERE id=?", (old_id,))
+    return copied
+
+
+def query_pc_history(limit, offset=0):
+    limit = max(1, min(int(limit), 200))
+    offset = max(0, int(offset))
+    with closing(pc_history_db()) as db:
+        db.row_factory = sqlite3.Row
+        count = db.execute("SELECT COUNT(*) FROM results").fetchone()[0]
+        if count == 0:
+            seed_pc_history_from_recent()
+        rows = db.execute(
+            """SELECT * FROM results
+               WHERE status IN ('completed','failed')
+               ORDER BY ended DESC, id DESC"""
+        ).fetchall()
+    jobs = _filter_visible_jobs(rows)
+    total = len(jobs)
+    page = jobs[offset:offset + limit]
+    return {
+        "store": "phone_studio_pc_history",
+        "path": str(pc_history_db_path()),
+        "jobs": page,
+        "pagination": {
+            "offset": offset,
+            "limit": limit,
+            "total": total,
+            "has_more": offset + len(page) < total,
+        },
+    }
+
+
+def get_pc_history_job(job_id):
+    if not isinstance(job_id, str) or not job_id:
+        return None
+    row = None
+    with closing(pc_history_db()) as db:
+        db.row_factory = sqlite3.Row
+        row = db.execute("SELECT * FROM results WHERE id=?", (job_id,)).fetchone()
+    if row is None:
+        with closing(results_db()) as recent:
+            recent.row_factory = sqlite3.Row
+            row = recent.execute("SELECT * FROM results WHERE id=?", (job_id,)).fetchone()
+        if row is not None:
+            with closing(pc_history_db()) as dst, dst:
+                _upsert_into(dst, dict(row))
+    return row_to_job(row) if row is not None else None
 
 
 def recent_failures(limit):
@@ -473,6 +574,30 @@ def register_queue(routes, server):
 
         result = await asyncio.to_thread(load)
         return web.json_response(result, headers={"Cache-Control": "no-store"})
+
+    @routes.get("/mobile/pc-history")
+    async def pc_history(request):
+        try:
+            limit = int(request.query.get("limit", 24))
+            offset = int(request.query.get("offset", 0))
+        except (ValueError, OverflowError):
+            raise web.HTTPBadRequest()
+
+        def load():
+            purge_enrich_results()
+            sync_history_into_results(server.prompt_queue)
+            return query_pc_history(limit, offset)
+
+        result = await asyncio.to_thread(load)
+        return web.json_response(result, headers={"Cache-Control": "no-store"})
+
+    @routes.get("/mobile/pc-history/{job_id}")
+    async def pc_history_job(request):
+        job_id = request.match_info.get("job_id")
+        job = await asyncio.to_thread(get_pc_history_job, job_id)
+        if job is None:
+            raise web.HTTPNotFound(text="pc history job not found")
+        return web.json_response(job, headers={"Cache-Control": "no-store"})
 
     @routes.get("/mobile/queue")
     async def snapshot(request):
