@@ -181,6 +181,9 @@ class KreaSheetKSampler:
         inputs["optional"] = {
             "clip": ("CLIP",),
             "reference": ("IMAGE",),
+            "scene": ("IMAGE", {"tooltip": "배경·장소 플레이트. 시트와 따로 넣어 ImageBatch 중앙크롭으로 얼굴 패널이 잘리지 않게 합니다."}),
+            "prompt": ("STRING", {"forceInput": True,
+                "tooltip": "장면 재배치 시 identity edit에 넣을 영문 프롬프트(보통 KreaSheetPrompt)."}),
             "sheet_engine": (list(SHEET_ENGINES), {
                 "default": SHEET_ENGINE_KREA,
                 "display_name": "시트 생성 엔진",
@@ -191,7 +194,7 @@ class KreaSheetKSampler:
 
     def sample(self, model, seed, steps, cfg, sampler_name, scheduler, positive, negative,
                latent_image, layout, vae, sheet_quality, denoise=1.0, clip=None, reference=None,
-               sheet_engine=SHEET_ENGINE_KREA):
+               scene=None, prompt=None, sheet_engine=SHEET_ENGINE_KREA):
         import nodes
         sampler = nodes.KSampler()
         engine = sheet_engine if sheet_engine in SHEET_ENGINES else SHEET_ENGINE_KREA
@@ -213,13 +216,146 @@ class KreaSheetKSampler:
             image, = nodes.ImageScaleBy().upscale(image, "lanczos", 1.5)
             latent, = nodes.VAEEncode().encode(vae, image)
             return draw(latent, 12, 0.15)
+        # Scene / POV / iPhone / none: attached photos must drive identity edit.
+        # Plain KSampler ignored `reference` and only followed the QwenVL paraphrase — outfit could
+        # match while the face drifted. ImageBatch also center-crops a wide sheet onto a portrait
+        # plate and can drop the face close-up panel, so `scene` stays on a separate socket.
         if layout.strip() != LAYOUTS[SHEET]:
+            if (reference is not None or scene is not None) and clip is not None and (prompt or "").strip():
+                return self.restage(model, clip, vae, latent_image, seed, steps, cfg,
+                                    sampler_name, scheduler, denoise, reference, prompt.strip(),
+                                    layout, scene)
             return sampler.sample(model, seed, steps, cfg, sampler_name, scheduler,
                                   positive, negative, latent_image, denoise)
         if clip is None:
             raise ValueError("캐릭터 시트의 세 시점을 그리려면 새로 저장된 Krea 2 워크플로우를 다시 열어 주세요.")
         return self.sheet(model, clip, vae, positive, negative, latent_image, seed, sheet_quality,
                           reference, engine)
+
+    @staticmethod
+    def _is_character_sheet(image):
+        h, w = image.shape[1:3]
+        return w >= int(h * 1.55)
+
+    @staticmethod
+    def restage(model, clip, vae, latent_image, seed, steps, cfg, sampler_name, scheduler,
+                denoise, reference, prompt, layout="", scene=None):
+        """Krea 2 identity-edit restage: sheet face/clothes + optional background scene."""
+        import nodes
+        import torch.nn.functional as F
+
+        def identity_face(sheet):
+            """Left face panel of a three-view sheet, else the whole image."""
+            height, width = sheet.shape[1:3]
+            if width >= int(height * 1.55):
+                return sheet[:, :, : width // 3, :3].contiguous()
+            return sheet[:, :, :, :3]
+
+        def split(tensor):
+            if tensor is None:
+                return []
+            return [tensor[i:i + 1, :, :, :3] for i in range(tensor.shape[0])]
+
+        imgs = split(reference) + split(scene)
+        if not imgs:
+            raise ValueError("장면 재배치에 참조 이미지가 필요합니다.")
+        sheets = [im for im in imgs if KreaSheetKSampler._is_character_sheet(im)]
+        scenes = [im for im in imgs if not KreaSheetKSampler._is_character_sheet(im)]
+        # Prefer the dedicated scene socket when the caller already split roles.
+        # Subject ref = face close-up only so headless middle panels cannot dilute identity.
+        if scene is not None and reference is not None and KreaSheetKSampler._is_character_sheet(reference[:1]):
+            a = split(scene)[0]
+            b = identity_face(reference[:1])
+            layout_reference = True
+            restage_person = False
+        elif sheets and scenes:
+            a = scenes[0]
+            b = identity_face(sheets[0])
+            layout_reference = True
+            restage_person = False
+        elif sheets:
+            a = identity_face(sheets[0])
+            b = identity_face(sheets[1]) if len(sheets) > 1 else None
+            layout_reference = False
+            restage_person = True
+        else:
+            a = imgs[0]
+            b = imgs[1] if len(imgs) > 1 else None
+            layout_reference = False
+            restage_person = False
+
+        instruction = (
+            "Produce a single finished photograph, one camera view. "
+            "The person reference is the face close-up: keep that exact face shape, eyes, brows, nose, "
+            "lips, skin tone, age, hair parting/length, and earrings. "
+            "Match clothing from the character sheet's full-body views (colors, fit, footwear). "
+            "Discard sheet layout, white studio backdrop and demonstration poses. "
+        )
+        if scenes and sheets:
+            instruction += (
+                "The first reference is the scene/background plate; the second is the person's face. "
+                "Place that same person into the scene. "
+            )
+        instruction += prompt
+        if layout.strip():
+            instruction += "\nTarget photographic composition: " + layout.strip()
+
+        samples = latent_image["samples"]
+        h, w = [side * 8 for side in samples.shape[-2:]]
+        latent = nodes.EmptyLatentImage().generate(w, h, 1)[0]
+
+        def bound(im):
+            hh, ww = im.shape[1:3]
+            scale = min(1.0, 1024 / max(hh, ww))
+            return F.interpolate(
+                im.movedim(-1, 1),
+                size=(max(16, round(hh * scale / 16) * 16), max(16, round(ww * scale / 16) * 16)),
+                mode="bilinear", align_corners=False).movedim(1, -1)
+
+        a = bound(a)
+        b = bound(b) if b is not None else None
+        face_ref = (b if layout_reference else a) if sheets else None
+        model = nodes.LoraLoaderModelOnly().load_lora_model_only(
+            model, "krea2_identity_edit_v2.safetensors", 1.0)[0]
+        patch = nodes.NODE_CLASS_MAPPINGS["Krea2EditModelPatch"]()
+        positions = {}
+        if layout_reference:
+            positions = {"ref_position_a": "aligned (trained)", "ref_position": "beside (right of target)"}
+        elif restage_person:
+            positions = {"ref_position": "beside (right of target)", "ref_position_a": "beside (right of target)"}
+        # Face lock: subject dial above the phone-studio identity guide default (4).
+        patched = patch.patch(
+            model, {"samples": vae.encode(a)},
+            source_latent_b={"samples": vae.encode(b)} if b is not None else None,
+            vae=vae, source_image=a, source_image_b=b, fit_mode="fit", target_latent=latent,
+            ref_boost=6.0, ref_boost_a=1.0, **positions)[0]
+        enc = nodes.NODE_CLASS_MAPPINGS["Krea2EditGroundedEncode"]()
+        positive = enc.encode(clip, instruction, image=a, image_b=b)[0]
+        negative = enc.encode(clip, "", image=a, image_b=b)[0]
+        out = nodes.KSampler().sample(
+            patched, seed, steps, cfg, sampler_name, scheduler, positive, negative, latent, denoise)
+        if face_ref is None:
+            return out
+        # Second pass: lock the sheet face onto the woman while keeping pose/scene/clothes.
+        pixels = nodes.VAEDecode().decode(vae, out[0])[0][..., :3]
+        face = bound(face_ref)
+        start = nodes.VAEEncode().encode(vae, pixels)[0]
+        face_prompt = (
+            "Edit the main woman only: replace her face with the exact face from the face reference. "
+            "Keep the same pose, body, hair length, clothing, other people, camera, and background. "
+            "Match face shape, eyes, brows, nose, lips, skin tone, and earrings from the face reference."
+        )
+        face_model = patch.patch(
+            model, {"samples": vae.encode(pixels)},
+            source_latent_b={"samples": vae.encode(face)},
+            vae=vae, source_image=pixels, source_image_b=face, fit_mode="fit", target_latent=start,
+            ref_boost=8.0, ref_boost_a=1.0,
+            ref_position="beside (right of target)", ref_position_a="aligned (trained)")[0]
+        pos = enc.encode(clip, face_prompt, image=pixels, image_b=face)[0]
+        neg = enc.encode(clip, "", image=pixels, image_b=face)[0]
+        return nodes.KSampler().sample(
+            face_model, seed, max(8, min(steps, 12)), 1.0, "euler", "simple",
+            pos, neg, start, 0.55)
 
     @staticmethod
     def whiten_studio(pixels):

@@ -564,6 +564,22 @@ async function refreshExtendStartFrame({force=false}={}){
     if(seq===continuationFrameSeq)message(err.message||'시작 프레임을 영상 끝에서 읽지 못했습니다.');
   }
 }
+async function enrichMediaDims(owner,name,value){
+  if(!value)return;
+  try{
+    const img=new Image();
+    img.src='/view?filename='+encodeURIComponent(value)+'&type=input';
+    await img.decode();
+    const sel=drafts[owner]?.[name+'SelectedFile'];
+    if(!sel||sel.value!==value)return;
+    sel.width=img.naturalWidth;sel.height=img.naturalHeight;save();
+  }catch{}
+}
+function isWideSheetFile(file,selected){
+  const w=Number(selected?.width||0),h=Number(selected?.height||0);
+  if(w>0&&h>0)return w>=h*1.55;
+  return /sheet|시트|character/i.test(String(file||'')+' '+String(selected?.label||''));
+}
 function selectMedia(owner,name,value,label){
   if(!value&&drafts[owner][name]){
     const previous=owner==='video'&&name==='image'?'lastFirstFrame':
@@ -584,6 +600,7 @@ function selectMedia(owner,name,value,label){
     if(changed||value)clearExtendStartFrame();
   }
   drafts[owner][name]=value;drafts[owner][name+'SelectedFile']={value,label};save();
+  if(value&&(owner==='image'||owner==='sheet'))void enrichMediaDims(owner,name,value);
   if(owner==='extend'&&name==='manual'&&value){
     drafts.extend.manualFromVideo=drafts.extend.video||'';
     drafts.extend.startFrameDirty=false;
@@ -2284,26 +2301,54 @@ function graphFor(k,d){
     // Sheet preset always needs the photo branch + sampler.reference (identity edit).
     if(sheetIdentity)n(19).index=1;
     if(d.branch==='1'||sheetIdentity){
-      const files=filledKreaRefs(d);
-      if(!files.length)throw Error(sheetIdentity?'캐릭터 시트는 참조 사진이 필요합니다.':'참조 사진을 한 장 이상 넣으세요.');
-      n(12).image=files[0];
+      const filled=[];
+      {
+        const count=imageRefCount(d,REF_MAX.image);
+        for(let i=1;i<=count;i++){
+          const key=imageRefKey(i),file=d[key];
+          if(file)filled.push({file,key});
+        }
+      }
+      if(!filled.length)throw Error(sheetIdentity?'캐릭터 시트는 참조 사진이 필요합니다.':'참조 사진을 한 장 이상 넣으세요.');
+      n(12).image=filled[0].file;
       g[12]._meta={title:'참조 사진 1'};
+      const loadIds=[['12',0]];
       let last=['12',0];
-      for(let i=1;i<files.length;i++){
+      for(let i=1;i<filled.length;i++){
         const loadId=String(200+i),batchId=String(220+i);
-        g[loadId]={class_type:'LoadImage',inputs:{image:files[i]},_meta:{title:'참조 사진 '+(i+1)}};
+        g[loadId]={class_type:'LoadImage',inputs:{image:filled[i].file},_meta:{title:'참조 사진 '+(i+1)}};
+        loadIds.push([loadId,0]);
         g[batchId]={class_type:'ImageBatch',inputs:{image1:last,image2:[loadId,0]},_meta:{title:'참조 묶음 '+(i+1)}};
         last=[batchId,0];
       }
-      if(files.length>1){
+      if(filled.length>1){
         n(13).image=last;
-        const note='\nReference photos are numbered 1–'+files.length+' in upload order (empty slots skipped). When the user says photo N, 사진 N, or N번, use that numbered reference.';
+        const note='\nReference photos are numbered 1–'+filled.length+' in upload order (empty slots skipped). When the user says photo N, 사진 N, or N번, use that numbered reference.';
         for(const id of [34,35])n(id).value=(d['rule'+id]||n(id).value||'')+note;
       }
       // Gemma prewrite injects English text and skips in-graph QwenVL — keep sampler.reference
       // so attached photos still reach generation (identity), not filename notes only.
-      if(g[7]?.class_type==='KreaSheetKSampler')n(7).reference=last;
-    }else if(g[7]?.class_type==='KreaSheetKSampler'&&'reference' in n(7))delete n(7).reference;
+      if(g[7]?.class_type==='KreaSheetKSampler'){
+        // Identity edit needs native sheet pixels. ImageBatch center-crops a wide sheet onto a
+        // portrait background and can drop the face close-up panel — split sheet vs scene sockets.
+        const packed=filled.map((item,idx)=>({
+          file:item.file,link:loadIds[idx],
+          sheet:isWideSheetFile(item.file,d[item.key+'SelectedFile']),
+        }));
+        const sheet=packed.find(p=>p.sheet)||(d.preset===presets[1]?packed[0]:null);
+        const scenes=packed.filter(p=>!sheet||p.file!==sheet.file);
+        if(sheet){
+          n(7).reference=sheet.link;
+          if(scenes[0])n(7).scene=scenes[0].link;else delete n(7).scene;
+        }else{
+          n(7).reference=last;
+          delete n(7).scene;
+        }
+        n(7).prompt=['70',0];
+      }
+    }else if(g[7]?.class_type==='KreaSheetKSampler'&&'reference' in n(7)){
+      delete n(7).reference;delete n(7).scene;delete n(7).prompt;
+    }
     return g;
   }else if(k==='video'){
     const ref=d.branch==='ref',pov=ref&&d.pov==='on';
@@ -2953,6 +2998,13 @@ async function runStudioQueuedJob(item){
     }
     setPrepStatus(job,'prompt','생성 대기열에 넣는 중…');
     if(k==='image'||k==='image_h3'||k==='video'||k==='extend')await ensureLoraChoices();
+    if(k==='image'||k==='sheet'){
+      const count=imageRefCount(d,k==='sheet'?REF_MAX.sheet:REF_MAX.image);
+      for(let i=1;i<=count;i++){
+        const key=imageRefKey(i),file=d[key],sel=d[key+'SelectedFile'];
+        if(file&&!(Number(sel?.width)>0&&Number(sel?.height)>0))await enrichMediaDims(k==='sheet'?'sheet':'image',key,file);
+      }
+    }
     const brief=(k==='edit'&&isEditBgRefPreset(d)?'빈 배경 레퍼런스':d.prompt)
       ||(k==='image'&&(d.fixedConditions||d.image))||(k==='image_h3'&&d.sheet)||'';
     const eng=d.editEngine||editEngine();
