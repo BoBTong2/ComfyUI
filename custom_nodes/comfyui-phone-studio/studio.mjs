@@ -2124,11 +2124,11 @@ function graphFor(k,d){
       const prefix=(source.graph?.[saveId]?.inputs?.filename_prefix)||(eng==='h3'?'FrameStudio/EditH3':'FrameStudio/EditQwen');
       const erase={
         '4':{class_type:'LoadImage',inputs:{image:need(d.image,'편집할 이미지')},_meta:{title:'편집할 이미지'}},
-        '50':{class_type:'PhoneStudioErasePerson',inputs:{image:['4',0],grow:24,blur:21},_meta:{title:'인물 제거 · 배경 채우기'}},
+        '50':{class_type:'PhoneStudioErasePerson',inputs:{image:['4',0],grow:36,blur:25},_meta:{title:'인물 제거 · 배경 레퍼런스 합성'}},
         [saveId]:{class_type:'SaveImage',inputs:{filename_prefix:prefix,images:['50',0]},_meta:{title:'저장'}},
       };
       if(d.eraseFill){
-        erase['51']={class_type:'LoadImage',inputs:{image:d.eraseFill},_meta:{title:'빈 배경 채우기'}};
+        erase['51']={class_type:'LoadImage',inputs:{image:d.eraseFill},_meta:{title:'배경 레퍼런스'}};
         erase['50'].inputs.fill_image=['51',0];
       }
       return erase;
@@ -2705,43 +2705,76 @@ async function uploadBlobAsInput(blob,filename){
   if(!data?.name)throw Error('빈 배경을 입력 폴더에 올리지 못했습니다.');
   return data.name;
 }
-async function generateEraseFillBackground(d){
-  // Same camera as the attachment: H3 edit with Picture 1, no VAE pixel lock.
-  // Result is mask-composited later — never replaces the whole frame.
-  if(!configs.edit_h3)configs.edit_h3=await api('/mobile/config/edit_h3');
+const ERASE_BG_REF_PROMPT=[
+  'Remove any remaining person silhouette, ghost, smear, muddy blur, or dark shadow blobs from image_1.',
+  'Keep the exact same camera angle, framing, vertical handrail, yellow-black hazard stripes, glass partition, metallic silver bench, white wall, window, and dark gray floor.',
+  'Make the empty subway seat and floor clean and photorealistic with natural metal reflections.',
+  'No people, no body parts, no silhouette, no ghost.',
+].join(' ');
+async function generateLamaBackgroundBase(d){
   const sourceName=need(d.image,'편집할 이미지');
-  const g=JSON.parse(JSON.stringify(configs.edit_h3.graph));
-  const n=i=>g[i].inputs;
-  const prompt='Edit <Picture 1>: keep the exact same camera angle, framing, poles, yellow-black hazard stripes, window, floor and metallic bench layout. Completely remove every person and body part. Fill only with empty seat and background continuation. No people.';
-  n(2).device='cpu';
-  n(4).image=sourceName;
-  Object.assign(n(5),{prompt,width:0,height:0});
-  for(const key of Object.keys(n(5)))if(key.startsWith('images.'))delete n(5)[key];
-  n(5)['images.image_1']=['4',0];
-  delete n(5).vae;
-  Object.assign(n(7),{
-    seed:crypto.getRandomValues(new Uint32Array(1))[0],
-    steps:Math.max(12,Number(n(7).steps)||12),
-    cfg:Math.max(1,Number(n(7).cfg)||1),
-    sampler_name:n(7).sampler_name||'euler',
-    scheduler:n(7).scheduler||'simple',
-    denoise:1,
-  });
-  if(g['9']?.inputs)g['9'].inputs.filename_prefix='FrameStudio/EraseFill';
-  applyProjectOutputPrefix(g);
+  const graph={
+    '4':{class_type:'LoadImage',inputs:{image:sourceName},_meta:{title:'첨부 원본'}},
+    '50':{class_type:'PhoneStudioErasePerson',inputs:{image:['4',0],grow:36,blur:25},_meta:{title:'LaMa 배경 베이스'}},
+    '9':{class_type:'SaveImage',inputs:{filename_prefix:'FrameStudio/BgRefLama',images:['50',0]},_meta:{title:'저장'}},
+  };
+  applyProjectOutputPrefix(graph);
   const queued=await api('/prompt',{method:'POST',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(60000),
-    body:JSON.stringify({prompt:g,client_id:uuid(),partial_execution_targets:['9'],extra_data:{phone_studio_brief:'erase-fill-same-frame'}})});
-  if(!queued?.prompt_id)throw Error('같은 구도 배경 채우기를 대기열에 넣지 못했습니다.');
+    body:JSON.stringify({prompt:graph,client_id:uuid(),partial_execution_targets:['9'],extra_data:{phone_studio_brief:'bg-ref-lama'}})});
+  if(!queued?.prompt_id)throw Error('배경 베이스(LaMa)를 대기열에 넣지 못했습니다.');
   if(prepActive)prepActive.helperPromptId=queued.prompt_id;
   try{
     const imgs=await awaitJobImages(queued.prompt_id,['9']);
     const im=imgs[0];
     const url='/view?'+new URLSearchParams({filename:im.filename,subfolder:im.subfolder||'',type:im.type||'output'});
     const blob=await (await fetch(url,{cache:'no-store'})).blob();
-    return await uploadBlobAsInput(blob,'erase_fill_'+Date.now()+'.png');
+    return await uploadBlobAsInput(blob,'bg_lama_'+Date.now()+'.png');
   }finally{
     if(prepActive?.helperPromptId===queued.prompt_id)delete prepActive.helperPromptId;
   }
+}
+async function generateBackgroundReference(d){
+  // Large-mask reality (web + local A/B): LaMa alone smears; Qwen alone can redraw a person.
+  // Best local path: LaMa base → Qwen refine (VAE on) → later mask-composite onto original.
+  if(!configs.edit_qwen)configs.edit_qwen=await api('/mobile/config/edit_qwen');
+  const lamaName=await generateLamaBackgroundBase(d);
+  const g=JSON.parse(JSON.stringify(configs.edit_qwen.graph));
+  const n=i=>g[i].inputs;
+  n(4).image=lamaName;
+  Object.assign(n(5),{
+    prompt:ERASE_BG_REF_PROMPT,
+    negative_prompt:'person, people, body, face, hands, legs, shoes, silhouette, ghost, smear, muddy blur, dark blob shadow',
+    resolution:0,
+  });
+  for(const key of Object.keys(n(5)))if(key.startsWith('images.'))delete n(5)[key];
+  n(5)['images.image_1']=['4',0];
+  n(5).vae=['3',0];
+  Object.assign(n(6),{
+    seed:crypto.getRandomValues(new Uint32Array(1))[0],
+    steps:Math.max(14,Number(n(6).steps)||14),
+    cfg:Math.max(1,Number(n(6).cfg)||1),
+    sampler_name:n(6).sampler_name||'euler',
+    scheduler:n(6).scheduler||'simple',
+    denoise:1,
+  });
+  if(g['8']?.inputs)g['8'].inputs.filename_prefix='FrameStudio/BgRef';
+  applyProjectOutputPrefix(g);
+  const queued=await api('/prompt',{method:'POST',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(60000),
+    body:JSON.stringify({prompt:g,client_id:uuid(),partial_execution_targets:['8'],extra_data:{phone_studio_brief:'bg-ref-from-attach'}})});
+  if(!queued?.prompt_id)throw Error('배경 레퍼런스 생성을 대기열에 넣지 못했습니다.');
+  if(prepActive)prepActive.helperPromptId=queued.prompt_id;
+  try{
+    const imgs=await awaitJobImages(queued.prompt_id,['8']);
+    const im=imgs[0];
+    const url='/view?'+new URLSearchParams({filename:im.filename,subfolder:im.subfolder||'',type:im.type||'output'});
+    const blob=await (await fetch(url,{cache:'no-store'})).blob();
+    return await uploadBlobAsInput(blob,'bg_ref_'+Date.now()+'.png');
+  }finally{
+    if(prepActive?.helperPromptId===queued.prompt_id)delete prepActive.helperPromptId;
+  }
+}
+async function generateEraseFillBackground(d){
+  return generateBackgroundReference(d);
 }
 async function enrichEditInstruction(d){
   if(normalizeWriterBackend(d)==='gemma4')return await writeGemmaImageFromWriter(d,{owner:'edit',freeVram:false});
@@ -2838,14 +2871,9 @@ async function runStudioQueuedJob(item){
           return;
         }
         const engErase=d.editEngine||editEngine();
-        if(engErase==='h3'){
-          // Same-camera H3 fill, then mask-composite (never swaps the whole frame).
-          setPrepStatus(job,'prompt','같은 구도로 인물만 지우는 중…');
-          d.eraseFill=await generateEraseFillBackground(d);
-        }else if(engErase==='qwen'){
-          // Qwen erase uses local LaMa same-frame fill inside PhoneStudioErasePerson.
-          setPrepStatus(job,'prompt','같은 구도로 인물만 지우는 중…');
-          delete d.eraseFill;
+        if(engErase==='qwen'||engErase==='h3'){
+          setPrepStatus(job,'prompt','첨부 사진으로 배경 레퍼런스를 만든 뒤 인물만 지웁니다…');
+          d.eraseFill=await generateBackgroundReference(d);
         }
       }else{
         setPrepStatus(job,'writer',normalizeWriterBackend(d)==='gemma4'
