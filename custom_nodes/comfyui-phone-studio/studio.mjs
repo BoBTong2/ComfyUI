@@ -104,8 +104,18 @@ const EDIT_ENGINES={
   qwen:{config:'edit_qwen',label:'QWEN 2.1 EDIT',save:'8',vram:'Qwen 편집'},
   h3:{config:'edit_h3',label:'MINIMAX H3 EDIT',save:'9',vram:'H3 편집'},
 };
+const EDIT_PRESETS=[
+  ['normal','일반 편집'],
+  ['bg_ref','빈 배경 레퍼런스'],
+];
 const editEngine=()=>EDIT_ENGINES[stored.editEngine]?stored.editEngine:'krea2';
 const editConfigKey=()=>EDIT_ENGINES[editEngine()].config;
+function normalizeEditPreset(d){
+  return EDIT_PRESETS.some(([v])=>v===d?.editPreset)?d.editPreset:'normal';
+}
+function isEditBgRefPreset(d){
+  return normalizeEditPreset(d)==='bg_ref';
+}
 const H3_SHEET_PROMPT='A single finished photograph of the person shown in <Picture 1> in a real location. Preserve facial identity from the face close-up on the sheet and clothing from the full-body views. Discard the character-sheet layout, grey studio backdrop and demonstration poses. One camera view, natural light.';
 const editLoras={'1.2':{identity:'krea2_identity_edit_v1_2_r128.safetensors'},'2.0':{identity:'krea2_identity_edit_v2.safetensors',general:'krea2_general_edit_v2.safetensors'}};
 const editPositions=[['aligned (trained)','aligned · 출력에 고정'],['beside (right of target)','beside · 옆에 배치'],['bag of features','bag of features · 실험']];
@@ -456,7 +466,7 @@ function defaults(k){
     const eg=(configs[editConfigKey()]||configs.edit)?.graph;
     if(eng==='qwen'&&eg){
       const sampler=eg[6].inputs;
-      return {engine:'qwen',prompt:eg[5].inputs.prompt||'',image:'',person:'',refCount:'1',
+      return {engine:'qwen',editPreset:'normal',prompt:eg[5].inputs.prompt||'',image:'',person:'',refCount:'1',
         writerBackend:'qwen',writingStyle:'enriched',imagePreset:'none',useVaeRef:true,
         resolution:Number(eg[5].inputs.resolution||0),
         seed:sampler.seed,seedPolicy:'random',steps:8,cfg:1,sampler:'euler',scheduler:'simple',denoise:1,
@@ -465,14 +475,14 @@ function defaults(k){
     }
     if(eng==='h3'&&eg){
       const sampler=eg[7].inputs;
-      return {engine:'h3',prompt:eg[5].inputs.prompt||'',image:'',person:'',refCount:'1',
+      return {engine:'h3',editPreset:'normal',prompt:eg[5].inputs.prompt||'',image:'',person:'',refCount:'1',
         writerBackend:'qwen',writingStyle:'enriched',imagePreset:'none',useVaeRef:true,
         seed:sampler.seed,seedPolicy:'random',steps:6,cfg:1,sampler:'euler',scheduler:'simple',denoise:1,
         unet:eg[1].inputs.unet_name,weightDtype:eg[1].inputs.weight_dtype||'default',
         clipName:eg[2].inputs.clip_name,vaeName:eg[3].inputs.vae_name};
     }
     const patch=n(7),pos=n(10),sampler=n(12);
-    return {engine:'krea2',prompt:pos.prompt,image:'',person:'',refCount:'1',
+    return {engine:'krea2',editPreset:'normal',prompt:pos.prompt,image:'',person:'',refCount:'1',
       writerBackend:'qwen',writingStyle:'enriched',imagePreset:'none',version:'1.2',task:'identity',recipe:'turbo',
       ratioMode:'auto',canvasRatio:n(9).aspect_ratio,megapixels:n(9).megapixels,seed:sampler.seed,seedPolicy:'random',
       unet:n(1).unet_name,weightDtype:n(1).weight_dtype,clipName:n(2).clip_name,vaeName:n(3).vae_name,
@@ -652,7 +662,7 @@ function studioJobTitle(k,d){
   if(k==='sheet')return '캐릭터 시트 생성';
   if(k==='image_h3')return 'H3 이미지 생성';
   if(k==='edit'){
-    if(d?.bgRefOnly||isEditBgRefIntent(d?.prompt))return '빈 배경 레퍼런스';
+    if(isEditBgRefPreset(d))return '빈 배경 레퍼런스';
     return ({krea2:'Krea 2 이미지 편집',qwen:'Qwen 이미지 편집',h3:'H3 이미지 편집'})[d?.editEngine||editEngine()]||'이미지 편집';
   }
   if(k==='video')return 'H3 영상 생성';
@@ -834,6 +844,7 @@ async function openMode(k,{imageEngine,toolsTool:nextTool}={}){
     const saved=drafts[k];
     if(k==='edit'){
       const keep={image:saved?.image,person:saved?.person,prompt:saved?.prompt,refCount:saved?.refCount||'1',
+        editPreset:normalizeEditPreset(saved||{}),
         writerBackend:saved?.writerBackend==='gemma4'?'gemma4':'qwen',
         writingStyle:saved?.writingStyle==='faithful'?'faithful':'enriched',
         imagePreset:normalizeImageWriterPreset(saved||{}),english:saved?.english,
@@ -844,7 +855,7 @@ async function openMode(k,{imageEngine,toolsTool:nextTool}={}){
         if(saved?.[key+'SelectedFile'])keep[key+'SelectedFile']=saved[key+'SelectedFile'];
       }
       const switched=saved?.engine&&saved.engine!==editEngine();
-      drafts.edit={...defaults('edit'),...(switched?{}:saved),...keep,engine:editEngine()};
+      drafts.edit={...defaults('edit'),...(switched?{}:saved),...keep,engine:editEngine(),editPreset:normalizeEditPreset({...saved,...keep})};
     }else drafts[k]={...defaults(k),...saved};
     if(drafts[k]?.imagePreset!==undefined)drafts[k].imagePreset=normalizeImageWriterPreset(drafts[k]);
     if(k==='image_h3')syncH3PhotoPreset(drafts[k]);
@@ -1616,24 +1627,15 @@ function editExtraRefControls(p,d){
   }
   p.append(el('p','편집 대상이 1번입니다. 「참조 칸 추가」로 최대 '+max+'장까지 붙입니다. 빈 칸은 빼고 채운 순서대로 <Picture 2>/image_2…에 붙습니다.','hint'));
 }
-function editBgRefControls(p,d){
-  p.append(el('p','첨부 사진에서 사람만 지운 빈 배경 이미지를 결과로 받습니다. 인물 제거(원본에 합성)와는 별도입니다.','hint'));
-  const make=button('빈 배경 레퍼런스만 만들기',()=>{
-    if(!drafts.edit.image){message('편집할 이미지를 먼저 선택하세요.');return}
-    if(Array.from(filesPending).some(key=>key.startsWith('edit:'))){message('파일을 가져오는 중입니다. 끝난 뒤 다시 눌러 주세요.');return}
-    drafts.edit.prompt=EDIT_BG_REF_PROMPT;
-    drafts.edit.bgRefOnly=true;
-    setDraft('prompt',EDIT_BG_REF_PROMPT,'edit');
-    setDraft('bgRefOnly',true,'edit');
-    enqueueStudioJob('edit',{...drafts.edit,prompt:EDIT_BG_REF_PROMPT,bgRefOnly:true});
-  });
-  make.disabled=locked.has('edit')||Array.from(filesPending).some(key=>key.startsWith('edit:'));
-  p.append(make);
-}
 function editControls(p,d){
+  d.editPreset=normalizeEditPreset(d);
   editEngineToggle(p);
+  select(p,'editPreset','편집 프리셋',EDIT_PRESETS,true);
   media(p,'image','편집할 이미지 · 1번','image');
-  editBgRefControls(p,d);
+  if(isEditBgRefPreset(d)){
+    p.append(el('p','첨부 사진에서 사람만 지운 빈 배경 이미지를 결과로 만듭니다. 편집 지시는 필요 없습니다.','hint'));
+    return;
+  }
   editExtraRefControls(p,d);
   if(editEngine()==='qwen'){
     editPromptField(p,d);
@@ -2135,8 +2137,8 @@ function graphFor(k,d){
     const eng=editEngine();
     const source=configs[editConfigKey()]||configs.edit;
     const eg=JSON.parse(JSON.stringify(source.graph)), en=i=>eg[i].inputs;
-    // Empty background reference only: return the clean plate as the edit result.
-    if(isEditBgRefIntent(d.prompt)||isEditBgRefIntent(d.english)){
+    // Empty background reference preset: return the clean plate as the edit result.
+    if(isEditBgRefPreset(d)){
       const saveId=EDIT_ENGINES[eng].save;
       const fill=need(d.eraseFill||d.image,'배경 레퍼런스');
       return {
@@ -2634,21 +2636,9 @@ const EDIT_ENRICH_SYSTEM_ENRICHED='You rewrite the user\'s image-edit instructio
 const EDIT_ERASE_ENGLISH_QWEN='Completely remove every person from image_1. Inpaint and fill that area with a natural continuation of the surrounding subway/room background only. The final photo must show empty background with no people, no body parts, and no silhouette.';
 const EDIT_ERASE_ENGLISH_H3='completely remove every person from the photo. Fill the removed area with plausible continuation of the background only. No people, no body parts, no silhouette.';
 const EDIT_ERASE_ENGLISH_KREA='Completely remove every person from the photo and fill with background only. No people remain.';
-const EDIT_BG_REF_PROMPT='빈 배경 레퍼런스';
-function isEditBgRefIntent(text){
-  const raw=String(text||'').trim();
-  if(!raw)return false;
-  if(/빈\s*배경\s*레퍼런스/.test(raw))return true;
-  if(/배경\s*레퍼런스/.test(raw))return true;
-  if(/빈\s*배경\s*(만|플레이트|plate)?\s*$/i.test(raw))return true;
-  if(/empty\s*background\s*(ref(erence)?|plate)?/i.test(raw))return true;
-  if(/background\s*reference/i.test(raw))return true;
-  return false;
-}
 function isEditEraseIntent(text){
   const raw=String(text||'');
   if(!raw.trim())return false;
-  if(isEditBgRefIntent(raw))return false;
   if(/(인물|사람).{0,8}(지워|제거|없애|삭제)/.test(raw))return true;
   if(/(배경\s*만|사람\s*없이|인물\s*없이)/.test(raw))return true;
   const t=raw.toLowerCase();
@@ -2899,16 +2889,15 @@ async function runStudioQueuedJob(item){
           d.canvasRatio=closestEditRatio(size.width,size.height,editRatios);
         }else d.canvasRatio=migrateEditRatio(d.canvasRatio,editRatios);
       }
-      if(isEditBgRefIntent(d.prompt)){
-        d.bgRefOnly=true;
+      if(isEditBgRefPreset(d)){
+        d.editPreset='bg_ref';
         d.useVaeRef=false;
-        d.english=EDIT_BG_REF_PROMPT;
+        d.english='';
+        setDraft('editPreset','bg_ref','edit');
         setDraft('useVaeRef',false,'edit');
-        setDraft('bgRefOnly',true,'edit');
-        setDraft('english',d.english,'edit');
         if(preview){
-          if(job){job.status='완료';job.prep=null;job.english=d.english;job.preview=true;save()}
-          if(mode===k){message('빈 배경 레퍼런스 모드로 정리했습니다.');showResult()}
+          if(job){job.status='완료';job.prep=null;job.english='';job.preview=true;save()}
+          if(mode===k){message('편집 프리셋 · 빈 배경 레퍼런스');showResult()}
           return;
         }
         setPrepStatus(job,'prompt','첨부 사진으로 사람 없는 배경 레퍼런스를 만드는 중…');
@@ -2960,10 +2949,11 @@ async function runStudioQueuedJob(item){
     }
     setPrepStatus(job,'prompt','생성 대기열에 넣는 중…');
     if(k==='image'||k==='image_h3'||k==='video'||k==='extend')await ensureLoraChoices();
-    const brief=d.prompt||(k==='image'&&(d.fixedConditions||d.image))||(k==='image_h3'&&d.sheet)||'';
+    const brief=(k==='edit'&&isEditBgRefPreset(d)?'빈 배경 레퍼런스':d.prompt)
+      ||(k==='image'&&(d.fixedConditions||d.image))||(k==='image_h3'&&d.sheet)||'';
     const eng=d.editEngine||editEngine();
     const targets=k==='image'?(preview?['65']:['9','65']):k==='image_h3'?['9']:k==='edit'?[EDIT_ENGINES[eng].save]:k==='tools'?['192']:({video:['29'],extend:['14','37','39']})[k];
-    const graph=graphFor(k,k==='edit'?{...d,prompt:d.english||d.prompt}:d);
+    const graph=graphFor(k,k==='edit'?{...d,editPreset:normalizeEditPreset(d),prompt:isEditBgRefPreset(d)?'':(d.english||d.prompt)}:d);
     if(k==='image'&&d.english&&normalizeWriterBackend(d)==='gemma4')injectPrewrittenImagePrompt(graph,d,d.english);
     if((k==='video'||k==='extend')&&d.queueWriter)await attachQueuedWriter(graph,k,d);
     applyProjectOutputPrefix(graph);
@@ -3020,7 +3010,8 @@ function enqueueStudioJob(k,d,preview=false,{noticeMode}={}){
     return null;
   }
   const id='prep-'+uuid();
-  const brief=d.prompt||(k==='image'&&(d.fixedConditions||d.image))||(k==='image_h3'&&d.sheet)||(k==='tools'&&(d.video||d.sheet))||'';
+  const brief=(k==='edit'&&isEditBgRefPreset(d)?'빈 배경 레퍼런스':d.prompt)
+    ||(k==='image'&&(d.fixedConditions||d.image))||(k==='image_h3'&&d.sheet)||(k==='tools'&&(d.video||d.sheet))||'';
   const title=(notice==='sheet'||(k==='sheet'))?'캐릭터 시트 생성':studioJobTitle(k,d);
   const job={id,k,preview,when:Date.now(),status:'처리 중',prep:'queued',title,
     brief:String(brief||'').trim().slice(0,100),noticeMode:notice};
@@ -3056,6 +3047,7 @@ async function submitStudio(preview=false){
     return;
   }
   if(k==='edit'&&!d.image){message('편집할 이미지를 선택하세요.');return}
+  if(k==='edit')d.editPreset=normalizeEditPreset(d);
   if(k==='sheet'){
     if(!configs.image){
       try{configs.image=await api('/mobile/config/image')}
@@ -3079,7 +3071,10 @@ async function submitStudio(preview=false){
     enqueueStudioJob(k,d,preview);
     return;
   }
-  if(!photo&&!d.prompt.trim()&&!(k==='image'&&d.fixedConditions.trim())){message(k==='edit'?'편집 지시를 입력하세요.':'장면 설명이나 고정 조건을 입력하세요.');return}
+  if(!(k==='edit'&&isEditBgRefPreset(d))&&!photo&&!d.prompt.trim()&&!(k==='image'&&d.fixedConditions.trim())){
+    message(k==='edit'?'편집 지시를 입력하세요.':'장면 설명이나 고정 조건을 입력하세요.');
+    return;
+  }
   // Preview still needs the written English on this screen — run through the same queue so submit stays free.
   enqueueStudioJob(k,d,preview);
 }
