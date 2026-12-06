@@ -651,7 +651,10 @@ function studioJobTitle(k,d){
   if(k==='image')return d?.preset===presets[0]?'캐릭터 시트 생성':'Krea 2 이미지 생성';
   if(k==='sheet')return '캐릭터 시트 생성';
   if(k==='image_h3')return 'H3 이미지 생성';
-  if(k==='edit')return ({krea2:'Krea 2 이미지 편집',qwen:'Qwen 이미지 편집',h3:'H3 이미지 편집'})[d?.editEngine||editEngine()]||'이미지 편집';
+  if(k==='edit'){
+    if(d?.bgRefOnly||isEditBgRefIntent(d?.prompt))return '빈 배경 레퍼런스';
+    return ({krea2:'Krea 2 이미지 편집',qwen:'Qwen 이미지 편집',h3:'H3 이미지 편집'})[d?.editEngine||editEngine()]||'이미지 편집';
+  }
   if(k==='video')return 'H3 영상 생성';
   if(k==='extend')return 'H3 영상 이어가기';
   if(k==='tools')return TOOLS[toolsTool()].title;
@@ -1613,9 +1616,24 @@ function editExtraRefControls(p,d){
   }
   p.append(el('p','편집 대상이 1번입니다. 「참조 칸 추가」로 최대 '+max+'장까지 붙입니다. 빈 칸은 빼고 채운 순서대로 <Picture 2>/image_2…에 붙습니다.','hint'));
 }
+function editBgRefControls(p,d){
+  p.append(el('p','첨부 사진에서 사람만 지운 빈 배경 이미지를 결과로 받습니다. 인물 제거(원본에 합성)와는 별도입니다.','hint'));
+  const make=button('빈 배경 레퍼런스만 만들기',()=>{
+    if(!drafts.edit.image){message('편집할 이미지를 먼저 선택하세요.');return}
+    if(Array.from(filesPending).some(key=>key.startsWith('edit:'))){message('파일을 가져오는 중입니다. 끝난 뒤 다시 눌러 주세요.');return}
+    drafts.edit.prompt=EDIT_BG_REF_PROMPT;
+    drafts.edit.bgRefOnly=true;
+    setDraft('prompt',EDIT_BG_REF_PROMPT,'edit');
+    setDraft('bgRefOnly',true,'edit');
+    enqueueStudioJob('edit',{...drafts.edit,prompt:EDIT_BG_REF_PROMPT,bgRefOnly:true});
+  });
+  make.disabled=locked.has('edit')||Array.from(filesPending).some(key=>key.startsWith('edit:'));
+  p.append(make);
+}
 function editControls(p,d){
   editEngineToggle(p);
   media(p,'image','편집할 이미지 · 1번','image');
+  editBgRefControls(p,d);
   editExtraRefControls(p,d);
   if(editEngine()==='qwen'){
     editPromptField(p,d);
@@ -2117,7 +2135,15 @@ function graphFor(k,d){
     const eng=editEngine();
     const source=configs[editConfigKey()]||configs.edit;
     const eg=JSON.parse(JSON.stringify(source.graph)), en=i=>eg[i].inputs;
-    // Person erase: rembg mask + OpenCV fill — diffusion VAE-lock cannot clear people.
+    // Empty background reference only: return the clean plate as the edit result.
+    if(isEditBgRefIntent(d.prompt)||isEditBgRefIntent(d.english)){
+      const saveId=EDIT_ENGINES[eng].save;
+      const fill=need(d.eraseFill||d.image,'배경 레퍼런스');
+      return {
+        '4':{class_type:'LoadImage',inputs:{image:fill},_meta:{title:'빈 배경 레퍼런스'}},
+        [saveId]:{class_type:'SaveImage',inputs:{filename_prefix:'FrameStudio/EditBgRef',images:['4',0]},_meta:{title:'저장'}},
+      };
+    }
     // Person erase: rembg + generative empty fill (VAE-lock edit cannot clear people).
     if((eng==='qwen'||eng==='h3')&&(d.useVaeRef===false)&&(isEditEraseIntent(d.prompt)||isEditEraseIntent(d.english))){
       const saveId=EDIT_ENGINES[eng].save;
@@ -2608,9 +2634,21 @@ const EDIT_ENRICH_SYSTEM_ENRICHED='You rewrite the user\'s image-edit instructio
 const EDIT_ERASE_ENGLISH_QWEN='Completely remove every person from image_1. Inpaint and fill that area with a natural continuation of the surrounding subway/room background only. The final photo must show empty background with no people, no body parts, and no silhouette.';
 const EDIT_ERASE_ENGLISH_H3='completely remove every person from the photo. Fill the removed area with plausible continuation of the background only. No people, no body parts, no silhouette.';
 const EDIT_ERASE_ENGLISH_KREA='Completely remove every person from the photo and fill with background only. No people remain.';
+const EDIT_BG_REF_PROMPT='빈 배경 레퍼런스';
+function isEditBgRefIntent(text){
+  const raw=String(text||'').trim();
+  if(!raw)return false;
+  if(/빈\s*배경\s*레퍼런스/.test(raw))return true;
+  if(/배경\s*레퍼런스/.test(raw))return true;
+  if(/빈\s*배경\s*(만|플레이트|plate)?\s*$/i.test(raw))return true;
+  if(/empty\s*background\s*(ref(erence)?|plate)?/i.test(raw))return true;
+  if(/background\s*reference/i.test(raw))return true;
+  return false;
+}
 function isEditEraseIntent(text){
   const raw=String(text||'');
   if(!raw.trim())return false;
+  if(isEditBgRefIntent(raw))return false;
   if(/(인물|사람).{0,8}(지워|제거|없애|삭제)/.test(raw))return true;
   if(/(배경\s*만|사람\s*없이|인물\s*없이)/.test(raw))return true;
   const t=raw.toLowerCase();
@@ -2861,7 +2899,21 @@ async function runStudioQueuedJob(item){
           d.canvasRatio=closestEditRatio(size.width,size.height,editRatios);
         }else d.canvasRatio=migrateEditRatio(d.canvasRatio,editRatios);
       }
-      if(isEditEraseIntent(d.prompt)){
+      if(isEditBgRefIntent(d.prompt)){
+        d.bgRefOnly=true;
+        d.useVaeRef=false;
+        d.english=EDIT_BG_REF_PROMPT;
+        setDraft('useVaeRef',false,'edit');
+        setDraft('bgRefOnly',true,'edit');
+        setDraft('english',d.english,'edit');
+        if(preview){
+          if(job){job.status='완료';job.prep=null;job.english=d.english;job.preview=true;save()}
+          if(mode===k){message('빈 배경 레퍼런스 모드로 정리했습니다.');showResult()}
+          return;
+        }
+        setPrepStatus(job,'prompt','첨부 사진으로 사람 없는 배경 레퍼런스를 만드는 중…');
+        d.eraseFill=await generateBackgroundReference(d);
+      }else if(isEditEraseIntent(d.prompt)){
         applyEditErasePolicy(d);
         setDraft('useVaeRef',false,'edit');
         setDraft('english',d.english,'edit');
