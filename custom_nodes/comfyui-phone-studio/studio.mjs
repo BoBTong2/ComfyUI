@@ -701,17 +701,41 @@ function engineKeyFor(k,d){
   if(k==='edit')return 'edit:'+(d.editEngine||editEngine());
   return k;
 }
-async function prepareQueuedStudioJob(k,d,{label}){
-  const engineKey=engineKeyFor(k,d);
-  if(needsClientEnrich(k,d)){
-    await prepareWhenJobStarts(label,engineKey);
-    return;
-  }
-  // Enrich가 없으면 Comfy 대기열에 바로 쌓는다. 엔진 전환만 대기열이 비었을 때 VRAM 정리.
+async function studioQueuesBusy(){
   let status=null;
   try{status=await api('/h3studio/status',{cache:'no-store',signal:AbortSignal.timeout(12000)})}
   catch(err){if(err.offline)throw err}
-  if(lastStartedEngineKey!==engineKey&&!(comfyQueueBusy(status)||liveQueueBusy())){
+  let busy=comfyQueueBusy(status);
+  if(busy){
+    const raw=await rawComfyQueueBusy();
+    if(raw===false)busy=false;
+  }
+  return {status,busy:busy||liveQueueBusy()};
+}
+async function prepareQueuedStudioJob(k,d,{label}){
+  const engineKey=engineKeyFor(k,d);
+  if(needsClientEnrich(k,d)){
+    const {busy}=await studioQueuesBusy();
+    if(busy){
+      // First edit is already on Comfy — do not wait for idle or /free (that blocked the
+      // second job from /mobile/queue and thrashed VRAM into a reload collapse).
+      // Skip client enrich so this edit can /prompt into pending behind the running one.
+      d.queueBehind=true;
+      lastStartedEngineKey=engineKey;
+      if(engineKey.startsWith('edit:'))lastEditEngine=engineKey.slice(5);
+      return;
+    }
+    // Idle: unload only on a real engine switch, not after every same-engine edit.
+    if(lastStartedEngineKey&&lastStartedEngineKey!==engineKey){
+      await prepareEngineVram({label:label+'용 메모리'});
+    }
+    lastStartedEngineKey=engineKey;
+    if(engineKey.startsWith('edit:'))lastEditEngine=engineKey.slice(5);
+    return;
+  }
+  // Enrich가 없으면 Comfy 대기열에 바로 쌓는다. 엔진 전환만 대기열이 비었을 때 VRAM 정리.
+  const {status,busy}=await studioQueuesBusy();
+  if(lastStartedEngineKey!==engineKey&&!busy){
     await prepareEngineVram({label:label+'용 메모리'});
   }
   lastStartedEngineKey=engineKey;
@@ -2995,10 +3019,14 @@ async function runStudioQueuedJob(item){
           return;
         }
         const engErase=d.editEngine||editEngine();
-        if(engErase==='qwen'||engErase==='h3'){
+        if((engErase==='qwen'||engErase==='h3')&&!d.queueBehind){
           setPrepStatus(job,'prompt','첨부 사진으로 배경 레퍼런스를 만든 뒤 인물만 지웁니다…');
           d.eraseFill=await generateBackgroundReference(d);
         }
+      }else if(d.queueBehind){
+        // Keep prior english or the user prompt so this edit can join /mobile/queue now.
+        if(!(d.english||'').trim())d.english=String(d.prompt||'').trim();
+        setPrepStatus(job,'prompt','앞 작업 뒤에 생성 대기열로 넣는 중…');
       }else{
         setPrepStatus(job,'writer',normalizeWriterBackend(d)==='gemma4'
           ?'Gemma4로 편집 지시를 영문화하는 중…'
@@ -3096,9 +3124,10 @@ async function pumpPrepQueue(){
 }
 function enqueueStudioJob(k,d,preview=false,{noticeMode}={}){
   const notice=noticeMode||k;
-  // Double-tap / dual tracking: one open prep for the same mode (preview is separate).
+  // Double-tap guard for most modes. Edit allows back-to-back (Qwen→Qwen / Qwen→Krea)
+  // so the second job can land on /mobile/queue while the first is still running.
   const same=item=>!!item&&(!!item.preview===!!preview)&&item.k===k&&(item.noticeMode||item.k)===notice;
-  if(prepQueue.some(same)||same(prepActive)){
+  if(k!=='edit'&&(prepQueue.some(same)||same(prepActive))){
     message('같은 작업이 이미 준비·실행 중입니다. 작업 현황에서 하나만 확인하세요.');
     return null;
   }
